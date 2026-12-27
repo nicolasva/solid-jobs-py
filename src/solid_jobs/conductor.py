@@ -5,11 +5,10 @@ import threading
 import time
 from concurrent import interpreters
 
-from . import gateway, keyspace, settings, worker
+from . import gateway, keyspace, recovery, settings, worker
 from .blueprint import Blueprint, redis_address
 from .errors import ConfigurationError, Error, RedisError
 from .heartbeat import INTERVAL, Heartbeat
-from .recovery import call as recover
 from .timer import Timer
 from .warm import WarmPool
 
@@ -87,7 +86,8 @@ class Conductor:
             self._spawn("messages", self._read_messages)
             self._spawn("sidecars", self._keep_sidecars)
             if config.redis_channel_entries:
-                recover(config)
+                # This identity: what a previous server of this process has left.
+                recovery.call(config, dead_identities=(self.identity,), host_only=True)
                 self._start_heartbeat(snapshot)
                 for processor_id in range(config.concurrency):
                     self._start_worker(f"worker {processor_id}", processor_id, None, snapshot, paths)
@@ -363,6 +363,6 @@ class Conductor:
         if not self.config.redis_channel_entries:
             return
         try:
-            recover(self.config, dead_identities=(self.identity,))
+            recovery.call(self.config, dead_identities=(self.identity,), host_only=True)
         except RedisError as error:
             self.config.logger.warning("Could not requeue the claims of this node: %s", error)

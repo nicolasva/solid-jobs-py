@@ -82,8 +82,8 @@ class EngineServerTest(IsolatedTestCase):
         self.assertEqual(len(gateway._managed), 1, "one sidecar for all workers")
 
     def test_the_lease_of_a_job_that_computes_is_extended(self):
-        self.engine_only(backends={"solid_engine": {"lease_ms": 600}})
-        job_id = MarkedTask.enqueue(self.engine.file, "spin", "spin", 2.5)
+        self.engine_only(backends={"solid_engine": {"lease_ms": 2000}})
+        job_id = MarkedTask.enqueue(self.engine.file, "spin", "spin", 5)
         self.server()
         wait_for(lambda: self.state(job_id) == "completed")
         self.assertEqual(self.count("spin"), 1)

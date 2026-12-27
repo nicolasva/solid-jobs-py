@@ -249,9 +249,8 @@ class GatewayTest(IsolatedTestCase):
         socket_path = gateway.ensure(REDIS_URL, [switched])
         install('echo "no Ruby for now" >&2; exit 1')
         os.kill(sidecar_of(socket_path), signal.SIGKILL)
-        wait_for(lambda: not sidecar_of(socket_path))
         with self.assertRaisesRegex(gateway.GatewayError, "no Ruby for now"):
-            gateway.revive()
+            wait_for(gateway.revive)  # it returns 0 until the system reports the end of the process
         install(f'exec {ruby} "$@"')
         self.assertEqual(gateway.revive(), 1)
         pool = GatewayPool(socket_path)

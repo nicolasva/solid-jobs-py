@@ -254,7 +254,8 @@ class HeldTasks:
 
 
 class QuarantinedTask:
-    """A member of PLANNED or RETRIES that could not be read as a job, moved byte for byte out of the scheduler's way."""
+    """What could not be read as a job, moved byte for byte out of the way: a member of PLANNED or RETRIES, or an entry of a
+    channel or of a claimed list (``source``)."""
 
     def __init__(self, id, raw, metadata, config=None):
         self.id = id

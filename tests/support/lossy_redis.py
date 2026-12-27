@@ -17,6 +17,7 @@ class LossyRedis:
     def __init__(self, redis_url):
         parts = urlsplit(redis_url)
         self.target = (parts.hostname, parts.port)
+        self.database = parts.path.strip("/") or "0"
         self.rules = []
         self._links = set()
         self._server = socket.create_server(("127.0.0.1", 0), backlog=64)
@@ -34,6 +35,12 @@ class LossyRedis:
     def refuse(self, match, message, times=1):
         """... or are answered with this error, and Redis does not get them."""
         return self._rule("error", match, times, message)
+
+    def delay(self, match, seconds):
+        """The next request that contains ``match`` is cut, and Redis gets it ``seconds`` later."""
+        rule = self._rule("late", match, 1)
+        rule.seconds, rule.arrived = seconds, False
+        return rule
 
     def cut(self):
         for link in list(self._links):
@@ -83,13 +90,24 @@ class LossyRedis:
                 link.redis.sendall(chunk)
                 continue
             rule.hits += 1
-            if rule.kind == "request":
+            if rule.kind == "late":
+                threading.Timer(rule.seconds, self._deliver, (chunk, rule)).start()
+            if rule.kind in ("request", "late"):
                 return
             if rule.kind == "error":
                 link.client.sendall(f"-{rule.message}\r\n".encode())
             else:
                 link.lose_next = True
                 link.redis.sendall(chunk)
+
+    def _deliver(self, chunk, rule):
+        """Over a connection of its own: the one of the request has gone."""
+        with socket.create_connection(self.target) as redis:
+            redis.sendall(f"SELECT {self.database}\r\n".encode())
+            redis.recv(1 << 10)
+            redis.sendall(chunk)
+            redis.recv(1 << 20)
+        rule.arrived = True
 
     @staticmethod
     def _replies(link):

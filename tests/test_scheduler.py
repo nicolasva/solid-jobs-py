@@ -10,6 +10,7 @@ from solid_jobs.catalog import Channel, Counters
 from solid_jobs.claim import Claim
 from solid_jobs.timer import Timer
 from tests.helpers import IsolatedTestCase
+from tests.support.liveness import beat_interval, write_lasting_beat
 
 RECORD = "tests.support.jobs.RecordTask"
 
@@ -142,10 +143,12 @@ class SchedulerTest(IsolatedTestCase):
         self.plan(envelope("due"))
         local = Blueprint.from_snapshot(self.config.snapshot())
         local.poll_interval_average = 0.05
+        write_lasting_beat(self.redis, local.identity)
         end = time.monotonic() + 1
-        Timer(local).run(lambda: time.monotonic() > end)
+        with beat_interval(0):
+            Timer(local).run(lambda: time.monotonic() > end)
         self.assertEqual(len(self.ready()), 1)
-        self.assertEqual(len([line for line in self.lines if "scheduler recovery failed" in line]), 1)
+        self.assertEqual(len([line for line in self.lines if "could not give back the jobs of" in line]), 1)
 
     def test_a_job_whose_publisher_has_gone_does_not_stop_the_jobs_behind_it(self):
         self.redis.call("SET", f"{keyspace.PUBLICATION_PREFIX}p1", "owner", "PX", 30_000)

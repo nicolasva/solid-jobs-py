@@ -2,6 +2,7 @@ import secrets
 from collections import namedtuple
 
 from . import keyspace
+from .utilities import sha1
 
 TIMEOUT_MS = 30_000
 FIELD = "_solid_jobs_publication"
@@ -34,6 +35,13 @@ def release(redis_pool, entries):
         "EVAL", RELEASE, len(entries),
         *[entry.key for entry in entries], *[entry.owner for entry in entries],
     )
+
+
+def publication_of(envelope, payload):
+    """What names the barrier of a job, as in the FIND of a claim. Without a publication field (another program), the bytes of
+    the job do."""
+    publication = envelope.get(FIELD)
+    return publication if isinstance(publication, str) else sha1(payload)
 
 
 def strip(envelope):

@@ -58,6 +58,18 @@ class LostRepliesTest(IsolatedTestCase):
         run_engine(self.config, lambda: self.redis.call("LLEN", keyspace.channel("default")) == 0 and self.runs("a") == 1)
         self.assertEqual((lost.hits, self.runs("a"), self.claimed()), (1, 1, False))
 
+    def test_a_reservation_that_redis_runs_late_leaves_no_job_behind(self):
+        """The worker has asked again meanwhile."""
+        keys = [f"late-{index}" for index in range(10)]
+        for key in keys:
+            CountedTask.enqueue(key)
+        late = self.relay.delay("claim_token = ARGV[1]", 0.6)
+        CountedTask.while_running = lambda _key: time.sleep(0.15)
+        total = lambda: sum(self.runs(key) for key in keys)
+        run_engine(self.config, lambda: late.arrived and total() >= 10 and not self.claimed())
+        self.assertEqual((total(), self.redis.call("LLEN", keyspace.channel("default"))), (10, 0))
+        self.assertEqual([line for line in self.lines if "stale" in line], [])
+
     def cut_acknowledgement(self, lose):
         CountedTask.enqueue("a")
         CountedTask.enqueue("b")

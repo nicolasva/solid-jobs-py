@@ -213,7 +213,7 @@ class EngineWorkerTest(IsolatedTestCase):
             time.sleep(0.005)
 
     def test_a_client_never_gives_a_request_the_reply_of_another_one(self):
-        client = SolidEngine(self.engine.url, timeout=0.1)
+        client = SolidEngine(self.engine.url, timeout=1)
         self.addCleanup(client.close)
         body = bytes(17)
         answer = lambda type, id: frame(type | 0x80, id, body)

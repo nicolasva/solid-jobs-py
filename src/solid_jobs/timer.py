@@ -5,12 +5,11 @@ import time
 import uuid
 from dataclasses import dataclass
 
-from . import keyspace, publication_barrier
+from . import keyspace, publication_barrier, quarantine, recovery
 from .errors import RedisCommandError, RedisConnectionError, RedisError
 from .instrumentation import emit
 from .publisher import Publisher
-from .recovery import call as recover
-from .utilities import dump_json, load_object, readable_text, realtime_milliseconds, run_script, sha1
+from .utilities import dump_json, realtime_milliseconds, run_script, sha1
 
 COLLECTIONS = (keyspace.RETRIES, keyspace.PLANNED)
 BATCH_SIZE = 100
@@ -115,6 +114,8 @@ class Timer:
         self._resume = {}
         self._notices = {}
         self._connection_warned = False
+        self._heard_since = None
+        self._silent_since = {}
         self._stopped = lambda: False
 
     def enqueue_due(self, now=None):
@@ -130,11 +131,23 @@ class Timer:
         try:
             while not stop():
                 self._connection_warned = False
-                self._guarded("recovery", lambda: recover(self.config, spare=self.config.identity))
+                self._guarded("recovery", self._recover)
                 self._guarded("promotion", self.enqueue_due)
                 self._interruptible_sleep(self._randomized_interval(), stop)
         finally:
             self.config.close()
+
+    def _recover(self):
+        """Other nodes are only judged by a server whose own beat has reached Redis for some time. After an outage, or when
+        Redis refuses all beats, every node looks dead, and those that live need a moment to beat again."""
+        if recovery.silence(self.config.redis_pool, self.config.identity) >= recovery.patience():
+            self._heard_since = None
+            return
+        now = time.monotonic()
+        if self._heard_since is None:
+            self._heard_since = now
+        if now - self._heard_since >= recovery.patience():
+            recovery.call(self.config, spare=self.config.identity, silent_since=self._silent_since, report=self._log_limited)
 
     def _guarded(self, phase, work):
         """Each phase fails alone: an error in Recovery does not delay promotion. A connection error is logged once per
@@ -142,12 +155,13 @@ class Timer:
         try:
             work()
         except RedisConnectionError as error:
+            self._heard_since = None
             if not self._connection_warned:
                 self._connection_warned = True
                 self.config.logger.warning("Redis scheduler poll failed, retrying: %s", _describe(error))
         except Exception as error:
-            if self._notice("phase", phase, type(error).__name__):
-                self.config.logger.error("SolidJobs scheduler %s failed: %s", phase, _describe(error))
+            self._log_limited(("phase", phase, type(error).__name__), "error",
+                              f"SolidJobs scheduler {phase} failed: {_describe(error)}")
 
     def _promote_due(self, collection, now):
         """Reads due members in score order without removing them.
@@ -292,7 +306,7 @@ class Timer:
         return "skipped"
 
     def _quarantine(self, collection, raw, reason, now):
-        pending = _Quarantine(collection, str(uuid.uuid4()), _quarantine_metadata(collection, raw, reason), reason)
+        pending = _Quarantine(collection, str(uuid.uuid4()), quarantine.describe(collection, raw, reason), reason)
         try:
             result = self._evaluate(
                 QUARANTINE, QUARANTINE_SHA, [collection, keyspace.QUARANTINE_RAW, keyspace.QUARANTINE_META],
@@ -313,10 +327,7 @@ class Timer:
         return "quarantined"
 
     def _announce_quarantine(self, pending):
-        metadata = pending.metadata
-        emit(self.config, "quarantined",
-             {"id": metadata.get("job_id"), "channel": metadata.get("channel"), "task": metadata.get("task")},
-             quarantine_id=pending.id, reason=pending.reason, source=pending.source)
+        quarantine.announce(self.config, pending.id, pending.metadata)
         if self._notice("quarantined", pending.source):
             self.config.logger.warning(
                 "SolidJobs moved a malformed member of %s to the quarantine (%s); inspect it with QuarantinedTasks",
@@ -325,6 +336,10 @@ class Timer:
     def _evaluate(self, script, sha, keys, *arguments):
         """PROMOTE and QUARANTINE recognise their own token, so they are safe to repeat."""
         return run_script(self.config.redis_pool, script, sha, keys, *arguments, idempotent=True)
+
+    def _log_limited(self, key, level, message):
+        if self._notice(*key):
+            getattr(self.config.logger, level)(message)
 
     def _notice(self, *parts):
         """True once per NOTICE_INTERVAL for the same parts."""
@@ -347,20 +362,3 @@ class Timer:
         deadline = time.monotonic() + duration
         while not stop() and time.monotonic() < deadline:
             time.sleep(0.05)
-
-
-def _quarantine_metadata(collection, raw, reason):
-    """Only a fixed reason code and identifiers that are text are kept: the exact bytes are stored apart, and parser
-    messages can quote them."""
-    metadata = {"source": collection, "reason": reason, "quarantined_ms": realtime_milliseconds()}
-    job = load_object(raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw)
-    for name, value in (("job_id", job.get("id")), ("channel", job.get("channel")), ("task", job.get("task"))):
-        if _is_identifier(value):
-            metadata[name] = value
-    return metadata
-
-
-def _is_identifier(value):
-    if isinstance(value, str):
-        return "\ufffd" not in value and readable_text(value) == value
-    return isinstance(value, int) and not isinstance(value, bool)

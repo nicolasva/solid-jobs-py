@@ -134,7 +134,7 @@ adresses, il l'écrit dans les logs et démarre.
 | | Redis | SolidEngine |
 |---|---|---|
 | Au moins une fois, réservation, nouvelles tentatives, planification | oui | oui |
-| Récupération après un crash | oui (heartbeat, environ 60 s) | oui (fin de la réservation, 30 s par défaut) |
+| Récupération après un crash | oui (10 à 25 s sur le même hôte, environ une minute sinon) | oui (fin de la réservation, 30 s par défaut) |
 | Pas de doublon pour un même identifiant de job | non | oui |
 | `get_job`, `cancel` | non | oui |
 | Archive des jobs abandonnés (`DiscardedTasks`), `IntegrityCheck`, compteurs | oui | non : le moteur garde lui-même ses jobs morts |
@@ -190,14 +190,16 @@ l'accepte, et ne prend pas d'autre job entre-temps.
 
 ## Garanties (identiques à la version Ruby)
 
-Mêmes clés Redis (`solid_jobs:*`) et mêmes scripts Lua que la version 0.7.0 de Ruby, à l'octet près : réservation fiable (liste *claimed*
-par worker), ack/requeue protégés par un jeton de claim (fencing), récupération des claims de nœuds morts, retries avec backoff,
-archive des échecs, tâches planifiées, barrière de publication, `IntegrityCheck`.
+Mêmes clés Redis (`solid_jobs:*`) et mêmes scripts Lua que la version 0.9.0 de Ruby, à l'octet près : réservation fiable (liste *claimed*
+par worker), ack/requeue protégés par un jeton de claim (fencing), récupération des jobs d'un serveur disparu (voir plus bas),
+retries avec backoff, archive des échecs, tâches planifiées, barrière de publication, `IntegrityCheck`.
 Livraison **at-least-once**, jamais exactly-once : rendez vos jobs idempotents.
 
 **Jobs planifiés** : le scheduler lit les jobs arrivés à échéance sans les retirer, puis les déplace un par un, chacun par un script
-atomique. Une réponse perdue ou un serveur tué à ce moment n'en perd aucun. Un membre illisible (JSON coupé, tâche absente…) part
-dans une quarantaine, octet pour octet, et n'empêche pas les autres d'avancer :
+atomique. Une réponse perdue ou un serveur tué à ce moment n'en perd aucun.
+
+**Quarantaine** : ce qui n'est pas un job (JSON coupé, `id` absent…) est mis de côté, octet pour octet, et n'empêche pas les autres
+d'avancer. Cela vaut pour un job planifié, une entrée d'une file et une entrée de la liste d'un serveur disparu (`entry.source`) :
 
 ```python
 for entry in solid_jobs.QuarantinedTasks():
@@ -211,6 +213,35 @@ des arguments modifiés par le job n'arrêtent plus un worker. Un sidecar mort e
 Un worker dont le code plante malgré tout n'est pas relancé : le serveur le signale, et `stop()` le rapporte (`crashed`).
 
 **fork** (gunicorn avec `--preload`, `multiprocessing` en mode `fork`) : un processus enfant ouvre ses propres connexions.
+
+## Quand un serveur disparaît
+
+Chaque serveur écrit un signe de vie (*heartbeat*) toutes les 5 secondes, et Redis l'oublie après 60. Le scheduler de chaque serveur
+regarde depuis combien de temps les autres se taisent. Il rend les jobs d'un serveur à leurs files quand :
+
+- ce serveur se tait depuis 60 secondes ;
+- ou depuis 15 secondes, soit trois signes de vie, et son processus n'est plus sur cet hôte.
+
+Après un crash, les jobs reviennent donc en 10 à 25 secondes si un autre serveur tourne sur le même hôte, et en une minute environ sinon.
+Un arrêt normal n'attend pas : le serveur rend lui-même ses jobs.
+
+- **Seul Redis mesure le silence.** Les horloges des hôtes ne comptent pas.
+- **Un serveur vérifie d'abord que les signes de vie arrivent.** Il ne juge les autres qu'une fois que les siens atteignent Redis depuis
+  15 secondes. Et quand un signe de vie s'efface d'un coup, il lui laisse 15 secondes pour revenir : après une panne de Redis, ou son
+  redémarrage sur une ancienne sauvegarde, tous les serveurs ont l'air morts pendant un instant.
+- **Un serveur qui démarre** ne reprend que les jobs des serveurs disparus de son propre hôte. Son scheduler s'occupe des autres : si leur
+  hôte a disparu depuis longtemps, leurs jobs reviennent 30 à 45 secondes après le démarrage.
+- **Un job que Redis refuse de déplacer reste où il est**, par exemple quand la clé de sa file n'est pas une liste. Une erreur l'écrit dans
+  les logs, au plus une fois par minute, et les autres jobs reviennent.
+
+Le silence n'est pas une preuve. Un serveur encore vivant est pris pour mort, et ses jobs en cours tournent une seconde fois, quand :
+
+- lui seul n'atteint plus Redis pendant plus de 60 secondes ;
+- sa machine est suspendue plus de 60 secondes, puis repart ;
+- il se tait plus de 15 secondes et partage son nom d'hôte avec un autre conteneur, qui ne voit pas son processus. Donnez à chaque
+  conteneur son propre nom d'hôte : Docker et Kubernetes le font par défaut.
+
+Aucun délai ne peut exclure ce second passage : rendez vos jobs idempotents.
 
 ## Arrêt
 

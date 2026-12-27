@@ -99,8 +99,8 @@ def realtime_milliseconds():
     return time.time_ns() // 1_000_000
 
 
-def sha1(script):
-    return hashlib.sha1(script.encode("utf-8")).hexdigest()
+def sha1(value):
+    return hashlib.sha1(value if isinstance(value, bytes) else value.encode("utf-8")).hexdigest()
 
 
 def run_script(pool, script, sha, keys, *arguments, **options):
