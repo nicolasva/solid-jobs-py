@@ -4,9 +4,12 @@ import logging
 import os
 import secrets
 import socket
+import time
+from urllib.parse import urlsplit
 
-from . import gateway
-from .errors import ConfigurationError
+from . import gateway, keyspace
+from .backends import Redis, SolidEngine
+from .errors import ConfigurationError, RedisCommandError, RedisError
 from .instrumentation import NullInstrumenter
 from .interceptors import InterceptorRegistry
 from .ipc import GatewayPool
@@ -17,6 +20,8 @@ from .utilities import class_path, constantize, stringify_keys
 DEFAULT_TASK_OPTIONS = {"channel": "default", "max_failures": 25}
 CHANNEL_ORDERS = ("priority", "weighted", "shuffle")
 EXECUTION_MODES = ("native", "warm", "auto")
+REDIS_ADAPTERS = ("redis", "solid_redis")
+KEYSPACE_PROBE_TTL = 30.0
 
 
 def _normalize_channels(values):
@@ -30,6 +35,14 @@ def _normalize_channels(values):
             raise ValueError("Channel weight must be positive")
         entries.append((name, weight))
     return entries
+
+
+def _redis_server(url):
+    """The server and the database of a Redis URL, without the credentials."""
+    parts = urlsplit(url)
+    if parts.scheme in ("unix", "") or not parts.hostname:
+        return url
+    return parts.scheme, parts.hostname, parts.port or 6379, parts.path.strip("/") or "0"
 
 
 class Blueprint:
@@ -65,13 +78,164 @@ class Blueprint:
         self._warm_client = None
         self._callbacks = {}
         self._redis_pool = None
+        # Where the jobs are stored: "redis" (through solid-redis), "solid_engine" (at ``url``), or a name of ``backends``.
+        self.backend = "redis"
+        self.url = None
+        self._backends = {}
+        self._channel_backends = {}
+        self._adapters = {}
+        self._keyspace_probes = {}
+        # ``(redis_url, ruby_command) -> socket path``, set in the workers of a server: they start no sidecar themselves.
+        self.gateway_provider = None
+
+    @property
+    def backends(self):
+        """Named backends: ``{name: {"adapter": "redis" | "solid_engine", "url": ..., ...}}``."""
+        return {name: dict(options) for name, options in self._backends.items()}
+
+    @backends.setter
+    def backends(self, definitions):
+        self._close_adapters()
+        self._backends = {str(name): stringify_keys(options) for name, options in (definitions or {}).items()}
+
+    @property
+    def channel_backends(self):
+        """The channels that do not use the default backend: ``{"bulk": "solid_engine"}``."""
+        return dict(self._channel_backends)
+
+    @channel_backends.setter
+    def channel_backends(self, mapping):
+        self._channel_backends = {str(channel): str(name) for channel, name in (mapping or {}).items()}
+
+    def backend_name_for(self, channel):
+        return self._channel_backends.get(str(channel), self.backend)
+
+    def is_redis_backend(self, name):
+        return self._backends.get(name, {}).get("adapter", name) in REDIS_ADAPTERS
+
+    def routed(self):
+        """True when a channel can leave the Redis of ``redis_url``."""
+        return (bool(self._channel_backends) or not self.is_redis_backend(self.backend)
+                or bool(self._backends.get(self.backend, {}).get("url")))
+
+    @property
+    def redis_channel_entries(self):
+        """The channels served by the Redis workers; ``engine_channel_entries`` has those of the other backends."""
+        return [(name, weight) for name, weight in self._channels
+                if self.is_redis_backend(self.backend_name_for(name))]
+
+    @property
+    def engine_channel_entries(self):
+        return [(name, weight) for name, weight in self._channels
+                if not self.is_redis_backend(self.backend_name_for(name))]
+
+    def backend_adapter(self, name):
+        """The adapter of a backend. It is shared by this configuration; ``build_backend`` makes a new one."""
+        if name not in self._adapters:
+            self._adapters[name] = self.build_backend(name)
+        return self._adapters[name]
+
+    def backend_adapter_for(self, channel):
+        return self.backend_adapter(self.backend_name_for(channel))
+
+    @property
+    def engine_backend(self):
+        """The SolidEngine adapter, None when none is configured."""
+        names = [*self._backends, self.backend, *self._channel_backends.values()]
+        name = next((name for name in names if not self.is_redis_backend(name)), None)
+        return None if name is None else self.backend_adapter(name)
+
+    def build_backend(self, name):
+        options = dict(self._backends.get(name, {}))
+        adapter, url = options.pop("adapter", name), options.pop("url", None)
+        if adapter in REDIS_ADAPTERS:
+            return Redis(self._derived(url), owned=True) if url else Redis(self)
+        if adapter != "solid_engine":
+            raise ConfigurationError(f"unknown backend adapter {adapter!r} for {name!r}")
+        url = url or self.url or os.environ.get("SOLID_ENGINE_URL")
+        if not url:
+            raise ConfigurationError(f"SolidEngine backend {name!r} needs a url")
+        try:
+            return SolidEngine(url, **options)
+        except TypeError as error:
+            raise ConfigurationError(f"unknown option of SolidEngine backend {name!r}: {error}") from error
+
+    def _derived(self, redis_url):
+        """The configuration of another Redis."""
+        derived = Blueprint(redis_url=redis_url, concurrency=self.concurrency)
+        derived.gateway_socket = None
+        for name in ("ruby_command", "gateway_provider", "logger", "instrumenter"):
+            setattr(derived, name, getattr(self, name))
+        return derived
+
+    def scoped_to(self, channel):
+        """A configuration that only reads this channel, over the connection of this one."""
+        scoped = Blueprint(redis_url=self.redis_url, concurrency=1, channels=[(channel, 1)])
+        scoped._redis_pool = self.redis_pool
+        scoped.logger, scoped.instrumenter, scoped.identity = self.logger, self.instrumenter, self.identity
+        return scoped
+
+    def local_redis_channel(self, channel):
+        """True when the due jobs of this channel stay in the Redis of ``redis_url``, so the scheduler can promote them
+        atomically: the backend of the channel is a Redis without its own ``url``, or with one that reaches the same
+        server and database. The scheduler holds the due jobs of any other channel in place (see HeldTasks)."""
+        if not self.routed():
+            return True
+        name = self.backend_name_for(channel)
+        if not self.is_redis_backend(name):
+            return False
+        return not self._backends.get(name, {}).get("url") or self._same_redis_keyspace(name)
+
+    def _same_redis_keyspace(self, name):
+        """The URLs are compared first. A URL written differently for the same keyspace (localhost instead of 127.0.0.1)
+        is recognised by a short-lived probe key, written through the primary connection and read through the one of the
+        backend. If the probe cannot run (for example an ACL that refuses its key), the keyspace counts as another one:
+        only the jobs of this backend are held."""
+        target = self.backend_adapter(name).config
+        if _redis_server(target.redis_url) == _redis_server(self.redis_url):
+            return True
+        same, until = self._keyspace_probes.get(name, (False, 0.0))
+        if time.monotonic() < until:
+            return same
+        same = self._probe_keyspace(name, target)
+        self._keyspace_probes[name] = same, time.monotonic() + KEYSPACE_PROBE_TTL
+        return same
+
+    def _probe_keyspace(self, name, target):
+        token = secrets.token_hex(16)
+        key = f"{keyspace.PROBE_PREFIX}{token}"
+        pool = self.redis_pool
+        try:
+            pool.call("SET", key, token, "PX", 10_000)
+        except RedisCommandError as error:
+            return self._unknown_keyspace(name, error)
+        try:
+            return target.redis_pool.call("GET", key) == token
+        except RedisError as error:
+            return self._unknown_keyspace(name, error)
+        finally:
+            try:
+                pool.call("DEL", key)
+            except RedisError:
+                pass  # it expires
+
+    def _unknown_keyspace(self, name, error):
+        self.logger.warning(
+            "SolidJobs could not compare the keyspace of Redis backend %s with the primary one through a %s* key "
+            "(%s: %s); the due jobs of this backend are held, and the comparison is repeated after %d s",
+            name, keyspace.PROBE_PREFIX, type(error).__name__, error, KEYSPACE_PROBE_TTL)
+        return False
 
     @property
     def redis_pool(self):
         if self._redis_pool is None:
-            path = self.gateway_socket or gateway.ensure(self.redis_url, self.ruby_command)
-            self._redis_pool = GatewayPool(path)
+            self._redis_pool = GatewayPool(self._gateway_path(), reopen=None if self.gateway_socket else self._gateway_path)
         return self._redis_pool
+
+    def _gateway_path(self):
+        if self.gateway_socket:
+            return self.gateway_socket
+        return (self.gateway_provider or gateway.ensure)(self.redis_url, self.ruby_command)
 
     @property
     def warm_pool(self):
@@ -119,7 +283,14 @@ class Blueprint:
         if self._redis_pool is not None:
             self._redis_pool.close()
             self._redis_pool = None
+        self._close_adapters()
         return self
+
+    def _close_adapters(self):
+        adapters, self._adapters = self._adapters, {}
+        self._keyspace_probes.clear()
+        for adapter in adapters.values():
+            adapter.close()
 
     @property
     def channels(self):
@@ -167,13 +338,17 @@ class Blueprint:
 
         A warm worker runs jobs locally and imports only ``warm_requires``; engines import ``requires``.
         """
-        if self.gateway_socket is None:
-            self.gateway_socket = gateway.ensure(self.redis_url, self.ruby_command)
         return json.dumps({
             "redis_url": self.redis_url,
-            "gateway_socket": self.gateway_socket,
+            # Without a channel in Redis, a server only starts the sidecar when a job needs it.
+            "gateway_socket": self._gateway_path() if self.redis_channel_entries else self.gateway_socket,
+            "ruby_command": self.ruby_command,
             "concurrency": self.concurrency,
             "channels": self._channels,
+            "backend": self.backend,
+            "url": self.url,
+            "backends": self._backends,
+            "channel_backends": self._channel_backends,
             "channel_order": self._channel_order,
             "reliable_fetch": self.reliable_fetch,
             "default_task_options": self._default_task_options,
@@ -204,8 +379,10 @@ class Blueprint:
             channels=data["channels"], gateway_socket=data["gateway_socket"],
         )
         config.channel_order = data["channel_order"]
-        for name in ("reliable_fetch", "on_complex_arguments", "poll_interval_average", "shutdown_timeout",
-                     "discarded_limit", "discarded_retention", "retry_base_delay", "retry_max_delay"):
+        config.ruby_command = tuple(data["ruby_command"])
+        for name in ("backend", "url", "backends", "channel_backends", "reliable_fetch", "on_complex_arguments",
+                     "poll_interval_average", "shutdown_timeout", "discarded_limit", "discarded_retention",
+                     "retry_base_delay", "retry_max_delay"):
             setattr(config, name, data[name])
         config.default_task_options = data["default_task_options"]
         config.identity = data["identity"]

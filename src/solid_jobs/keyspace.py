@@ -10,6 +10,9 @@ PUBLICATION_PREFIX = f"{PREFIX}:publication:"
 PROCESSED = f"{PREFIX}:metrics:processed"
 FAILED = f"{PREFIX}:metrics:failed"
 CHANNEL_PREFIX = f"{PREFIX}:channel:"
+QUARANTINE_RAW = f"{PREFIX}:quarantine:raw"
+QUARANTINE_META = f"{PREFIX}:quarantine:meta"
+PROBE_PREFIX = f"{PREFIX}:probe:"
 
 
 def channel(name):

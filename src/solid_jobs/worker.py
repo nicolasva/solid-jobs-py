@@ -1,64 +1,119 @@
 """Entry point executed inside each worker subinterpreter (PEP 734, own GIL)."""
 
+import itertools
+import json
 import logging
+import math
 import queue
 import sys
 import threading
+import time
+
+from .errors import GatewayError
 
 WORKER_CODE = (
     "from solid_jobs import worker\n"
-    "worker.main(snapshot, processor_id, control, heartbeat, ready, paths)\n"
+    "worker.main(snapshot, name, processor_id, backend, control, messages, paths)\n"
 )
+POLL = 0.05
 
 
-def main(snapshot, processor_id, control, heartbeat, ready, paths):
-    import json
+def drain(messages):
+    """The messages of a cross-interpreter queue. Its get(timeout=...) busy-spins on 3.14 and starves the jobs."""
+    while True:
+        try:
+            yield messages.get_nowait()
+        except queue.Empty:
+            return
 
+
+class _Gateways:
+    """Asks the server for the sidecar of a Redis that the server itself does not use: it starts one for all workers."""
+
+    def __init__(self, name, messages):
+        self.name = name
+        self.messages = messages
+        self._answers = {}
+        self._ids = itertools.count(1)
+
+    def ask(self, redis_url, _ruby_command):
+        request, answers = next(self._ids), queue.SimpleQueue()
+        self._answers[request] = answers
+        try:
+            self.messages.put(("gateway", self.name, request, redis_url))
+            while True:
+                try:
+                    socket_path, error = answers.get(timeout=POLL)  # ExecutionHalt could not end a longer wait
+                    break
+                except queue.Empty:
+                    pass
+        finally:
+            del self._answers[request]
+        if socket_path is None:
+            raise GatewayError(error)
+        return socket_path
+
+    def answer(self, request, socket_path, error):
+        if request in self._answers:
+            self._answers[request].put((socket_path, error))
+
+
+def main(snapshot, name, processor_id, backend, control, messages, paths):
+    """``backend``: None for the channels in Redis, otherwise the JSON of ``[name of the backend, its channels]``."""
     for path in reversed(json.loads(paths)):
         if path not in sys.path:
             sys.path.insert(0, path)
 
     from . import settings
+    from .backends import Worker
     from .blueprint import Blueprint
     from .engine import Engine
 
-    config = engine = None
+    config = None
+    gateways = _Gateways(name, messages)
     try:
         config = Blueprint.from_snapshot(snapshot)
         if not logging.getLogger().handlers:
             logging.basicConfig(level=config.logger.getEffectiveLevel(),
-                                format=f"%(asctime)s %(levelname)s [worker-{processor_id}] %(message)s")
+                                format=f"%(asctime)s %(levelname)s [{name.replace(' ', '-')}] %(message)s")
         settings.use_config(config)
-        engine = Engine(config, identity=config.identity, processor_id=processor_id, heartbeat=heartbeat)
-        config.redis_pool.call("PING")
+        config.gateway_provider = gateways.ask
+        if backend is None:
+            runner = Engine(config, identity=config.identity, processor_id=processor_id, heartbeat=messages)
+            config.redis_pool.call("PING")
+        else:
+            runner = Worker(config, *json.loads(backend), processor_id=processor_id)
     except BaseException as error:
-        ready.put(("failed", processor_id, f"{type(error).__name__}: {error}"))
+        messages.put(("booted", name, f"{type(error).__name__}: {error}"))
         if config is not None:
             config.close()
         return
-    ready.put(("ready", processor_id, ""))
+    messages.put(("booted", name, None))
 
     commands = queue.Queue()
-    finished = threading.Event()
+    begun, finished = threading.Event(), threading.Event()
 
     def listen():
-        while not finished.is_set():
-            try:
-                command = control.get_nowait()
-            except queue.Empty:
-                # Queue.get(timeout=...) busy-spins on 3.14 and starves the executor thread.
-                finished.wait(0.05)
-                continue
-            commands.put(command)
-            if command == "stop":
-                if engine.busy() and not finished.wait(config.shutdown_timeout):
-                    engine.interrupt_current()
-                return
+        interrupt_at = math.inf
+        while not finished.wait(POLL):
+            for message in drain(control):
+                if isinstance(message, tuple):
+                    gateways.answer(*message)
+                    continue
+                commands.put(message)
+                if message == "stop":
+                    interrupt_at = time.monotonic() + config.shutdown_timeout
+                if message in ("start", "stop"):
+                    begun.set()
+            if time.monotonic() >= interrupt_at and runner.interrupt_current():
+                interrupt_at = math.inf
 
-    listener = threading.Thread(target=listen)
+    listener = threading.Thread(target=listen, name="solid-jobs-listener")
     listener.start()
     try:
-        engine.run(commands)
+        begun.wait()  # no worker takes a job before all are ready: a start that fails has not run any
+        result = runner.run(commands)
     finally:
         finished.set()
-        listener.join(1)
+        listener.join()
+    messages.put(("ended", name, result["processed"], result["failed"]))

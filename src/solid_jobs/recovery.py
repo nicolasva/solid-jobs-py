@@ -6,40 +6,47 @@ import time
 from . import keyspace, publication_barrier
 from .errors import RedisError
 from .instrumentation import emit
+from .utilities import scan
 
 CLAIMED_PATTERN = f"{keyspace.PREFIX}:node:*:claimed:*"
-RESTORE_ONE = """
+# The payload is moved as it is: cjson would change its numbers and its empty lists. Without a publication field (another
+# program), its barrier is named after its bytes, as in the TAKE of a claim.
+RESTORE_ONE = """\
 local payload = redis.call("rpop", KEYS[1])
 if payload then
   local envelope = cjson.decode(payload)
-  local publication = envelope["__FIELD__"]
-  if not publication then
-    publication = ARGV[3]
-    envelope["__FIELD__"] = publication
-    payload = cjson.encode(envelope)
-  end
-  redis.call("set", ARGV[1] .. publication, ARGV[4], "PX", ARGV[2])
+  local publication = envelope["__FIELD__"] or redis.sha1hex(payload)
+  redis.call(
+    "set",
+    ARGV[1] .. publication,
+    ARGV[3],
+    "PX",
+    ARGV[2]
+  )
   redis.call("rpush", "__PREFIX__:channel:" .. envelope["channel"], payload)
-  return {payload, publication, ARGV[4]}
+  return {payload, publication, ARGV[3]}
 end
 """.replace("__FIELD__", publication_barrier.FIELD).replace("__PREFIX__", keyspace.PREFIX)
 
 HEARTBEAT_TTL = 60
 
 
-def call(config, dead_identities=()):
-    """Requeue claims of dead nodes into their channels. ``dead_identities`` forces specific nodes."""
+def call(config, dead_identities=(), spare=None):
+    """Requeues the claims of dead nodes into their channels.
+
+    ``dead_identities`` forces specific nodes. ``spare`` names a node that the caller knows to be alive, whatever its last
+    beat says.
+    """
     recovered = 0
     pool = config.redis_pool
-    for key in _scan_keys(pool):
+    for key in scan(pool, CLAIMED_PATTERN):
         node_key = key.split(":claimed:", 1)[0]
         identity = node_key[len(f"{keyspace.PREFIX}:node:"):]
-        if identity not in dead_identities and _alive(config, identity):
+        if identity == spare or (identity not in dead_identities and _alive(config, identity)):
             continue
         while True:
-            restored = pool.call(
-                "EVAL", RESTORE_ONE, 1, key, keyspace.PUBLICATION_PREFIX,
-                publication_barrier.TIMEOUT_MS, secrets.token_hex(16), secrets.token_hex(16))
+            restored = pool.call("EVAL", RESTORE_ONE, 1, key, keyspace.PUBLICATION_PREFIX,
+                                 publication_barrier.TIMEOUT_MS, secrets.token_hex(16))
             if not restored:
                 break
             payload, publication, owner = restored
@@ -77,12 +84,3 @@ def _process_alive(pid):
     except PermissionError:
         return True
     return True
-
-
-def _scan_keys(pool):
-    cursor, keys = "0", []
-    while True:
-        cursor, found = pool.call("SCAN", cursor, "MATCH", CLAIMED_PATTERN, "COUNT", 100)
-        keys.extend(found)
-        if cursor == "0":
-            return keys

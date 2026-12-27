@@ -22,8 +22,19 @@ class NoCapturedTask(Error):
     pass
 
 
+class NotSupported(Error):
+    """The backend of a channel cannot do what is asked, see ``backend.supports(capability)``."""
+
+
 class RedisError(Error):
-    pass
+    """``outcome_unknown`` is true when the command had left and its reply never came: Redis may have run it.
+
+    A write is then not sent again by itself, only the application knows whether it may run twice.
+    """
+
+    def __init__(self, message="", outcome_unknown=False):
+        super().__init__(message)
+        self.outcome_unknown = outcome_unknown
 
 
 class RedisConnectionError(RedisError):
@@ -32,6 +43,10 @@ class RedisConnectionError(RedisError):
 
 class RedisCommandError(RedisError):
     pass
+
+
+class RedisProtocolError(RedisError):
+    """The replies do not fit the commands."""
 
 
 class GatewayError(RedisConnectionError):

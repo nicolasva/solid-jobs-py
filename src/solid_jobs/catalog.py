@@ -1,32 +1,21 @@
 """Read/inspect API over the SolidJobs Redis keyspace (counters, channels, nodes, claims...)."""
 
 import json
+import time
 from datetime import datetime
 
 from . import keyspace, settings
+from .errors import InvalidJobError
 from .publisher import Publisher
+from .utilities import load_object, pairs, scan
 
 
 def _cfg(config):
     return config or settings.config()
 
 
-def _scan(pool, pattern):
-    cursor, found = "0", []
-    while True:
-        cursor, batch = pool.call("SCAN", cursor, "MATCH", pattern, "COUNT", 100)
-        found.extend(batch)
-        if cursor == "0":
-            return found
-
-
 def _time(seconds):
     return datetime.fromtimestamp(float(seconds)) if seconds is not None else None
-
-
-def _pairs(flat):
-    flat = flat or []
-    return list(zip(flat[0::2], flat[1::2]))
 
 
 class Counters:
@@ -55,6 +44,13 @@ class Counters:
     def discarded(self):
         return int(self._pool.call("ZCARD", keyspace.DISCARDED))
 
+    def held(self):
+        """Due jobs that the scheduler holds because their channel routes away from this Redis (see HeldTasks)."""
+        return HeldTasks(self.config, limit=None).size()
+
+    def quarantined(self):
+        return QuarantinedTasks(self.config).size()
+
     def nodes(self):
         return int(self._pool.call("SCARD", keyspace.NODES))
 
@@ -67,9 +63,11 @@ class Counters:
 
 
 class StoredTask:
+    """``raw`` has the exact bytes of the job: a str, or bytes when they are not valid UTF-8."""
+
     def __init__(self, raw, score=None, config=None, owner=None):
         self.raw = raw
-        self.envelope = json.loads(raw)
+        self.envelope = json.loads(raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw)
         self.score = float(score) if score is not None else None
         self.config = _cfg(config)
         self.owner = owner
@@ -84,14 +82,24 @@ class StoredTask:
 
     def remove(self):
         if isinstance(self.owner, TimedTasks):
-            return self.config.redis_pool.call("ZREM", self.owner.key, self.raw)
+            return self.config.redis_pool.idempotent_call("ZREM", self.owner.key, self.raw)
         if isinstance(self.owner, Channel):
+            # Not safe to repeat: a list can hold the same bytes twice.
             return self.config.redis_pool.call("LREM", self.owner.storage_key, 1, self.raw)
         return False
 
     def requeue(self):
-        self.remove()
-        return Publisher(config=self.config).publish(self.envelope)
+        """Publishes the job, then removes it from where it is stored. A failure in between leaves the job twice, never
+        zero times. It stays if a publish interceptor suppresses its publication."""
+        self._check_readable()
+        job_id = Publisher(config=self.config).publish(self.envelope)
+        if job_id:
+            self.remove()
+        return job_id
+
+    def _check_readable(self):
+        if isinstance(self.raw, bytes):
+            raise InvalidJobError("The job is not valid UTF-8: it cannot be published again without a change")
 
     def _millis(self, field):
         value = self.envelope.get(field)
@@ -113,15 +121,14 @@ class Channel:
         return keyspace.channel(self.name)
 
     def __iter__(self):
-        for raw in reversed(self.config.redis_pool.call("LRANGE", self.storage_key, 0, -1) or []):
+        raws = self.config.redis_pool.execute(["LRANGE", self.storage_key, 0, -1], exact=True)
+        for raw in reversed(raws or []):
             yield StoredTask(raw, config=self.config, owner=self)
 
     def size(self):
         return int(self.config.redis_pool.call("LLEN", self.storage_key))
 
     def waiting_time(self):
-        import time
-
         raw = self.config.redis_pool.call("LINDEX", self.storage_key, -1)
         if not raw:
             return 0.0
@@ -153,8 +160,8 @@ class TimedTasks:
         self.config = _cfg(config)
 
     def __iter__(self):
-        values = self.config.redis_pool.call("ZRANGE", self.key, 0, -1, "WITHSCORES")
-        for raw, score in _pairs(values):
+        values = self.config.redis_pool.execute(["ZRANGE", self.key, 0, -1, "WITHSCORES"], exact=True)
+        for raw, score in pairs(values):
             yield StoredTask(raw, score=score, config=self.config, owner=self)
 
     def size(self):
@@ -188,6 +195,130 @@ class DiscardedTasks(TimedTasks):
         super().__init__(keyspace.DISCARDED, config)
 
 
+class HeldTask(StoredTask):
+    """A due job held in PLANNED or RETRIES because its channel routes to a backend outside this Redis."""
+
+    def __init__(self, raw, channel, backend, **options):
+        super().__init__(raw, **options)
+        self._channel = channel
+        self.backend = backend
+
+    channel = property(lambda self: self._channel)
+    source = property(lambda self: self.owner.key)
+
+    def requeue(self):
+        """Publishes the job through the current routing, without publish interceptors, then removes it from its set. If
+        the removal fails after the publication, the job exists twice, never zero times."""
+        self._check_readable()
+        job_id = Publisher(config=self.config).republish(self.envelope)
+        self.remove()
+        return job_id
+
+
+class HeldTasks:
+    """The due jobs that the scheduler holds instead of migrating them to another backend. Computed on read from the
+    current routing."""
+
+    PAGE_SIZE = 1_000
+
+    def __init__(self, config=None, limit=10_000):
+        self.config = _cfg(config)
+        self.limit = limit
+
+    def __iter__(self):
+        if not self.config.routed():
+            return
+        publisher, cutoff, found = Publisher(config=self.config), time.time(), 0
+        for key in (keyspace.RETRIES, keyspace.PLANNED):
+            owner = TimedTasks(key, self.config)
+            for raw, score in self._due(key, cutoff):
+                envelope, reason = publisher.promotion_candidate(raw)
+                if reason or self.config.local_redis_channel(envelope["channel"]):
+                    continue
+                channel = envelope["channel"]
+                yield HeldTask(raw, channel, self.config.backend_name_for(channel), score=score, config=self.config,
+                               owner=owner)
+                found += 1
+                if self.limit and found >= self.limit:
+                    return
+
+    def size(self):
+        return sum(1 for _ in self)
+
+    def _due(self, key, cutoff):
+        offset = 0
+        while page := self.config.redis_pool.execute(
+                ["ZRANGE", key, "-inf", cutoff, "BYSCORE", "LIMIT", offset, self.PAGE_SIZE, "WITHSCORES"], exact=True):
+            yield from pairs(page)
+            offset += self.PAGE_SIZE
+
+
+class QuarantinedTask:
+    """A member of PLANNED or RETRIES that could not be read as a job, moved byte for byte out of the scheduler's way."""
+
+    def __init__(self, id, raw, metadata, config=None):
+        self.id = id
+        self.raw = raw
+        self.metadata = metadata
+        self.config = _cfg(config)
+
+    source = property(lambda self: self.metadata.get("source"))
+    reason = property(lambda self: self.metadata.get("reason"))
+    job_id = property(lambda self: self.metadata.get("job_id"))
+    channel = property(lambda self: self.metadata.get("channel"))
+    task = property(lambda self: self.metadata.get("task"))
+
+    @property
+    def quarantined_at(self):
+        stamp = self.metadata.get("quarantined_ms")
+        return _time(float(stamp) / 1000) if stamp else None
+
+    def delete(self):
+        return QuarantinedTasks(self.config).delete(self.id)
+
+    def requeue(self, envelope):
+        """Publishes a corrected envelope like any new job (publish interceptors included). The entry is deleted only after
+        the publication returned a job ID, so a failed or suppressed publication keeps it."""
+        published = Publisher(config=self.config).publish(envelope)
+        if published:
+            self.delete()
+        return published
+
+
+class QuarantinedTasks:
+    def __init__(self, config=None):
+        self.config = _cfg(config)
+
+    def __iter__(self):
+        pool, cursor, seen = self.config.redis_pool, "0", set()
+        while True:
+            cursor, fields = pool.execute(["HSCAN", keyspace.QUARANTINE_RAW, cursor, "COUNT", 100], exact=True)
+            entries = [(id, raw) for id, raw in pairs(fields) if id not in seen]
+            if entries:
+                seen.update(id for id, _ in entries)
+                details = pool.call("HMGET", keyspace.QUARANTINE_META, *[id for id, _ in entries])
+                for (id, raw), metadata in zip(entries, details):
+                    yield QuarantinedTask(id, raw, load_object(metadata), self.config)
+            if cursor == "0":
+                return
+
+    def size(self):
+        return int(self.config.redis_pool.call("HLEN", keyspace.QUARANTINE_RAW))
+
+    def find(self, id):
+        pool = self.config.redis_pool
+        raw = pool.execute(["HGET", keyspace.QUARANTINE_RAW, id], exact=True)
+        if raw is None:
+            return None
+        return QuarantinedTask(id, raw, load_object(pool.call("HGET", keyspace.QUARANTINE_META, id)), self.config)
+
+    def delete(self, id):
+        with self.config.redis_pool.pipelined() as pipeline:
+            pipeline.idempotent_call("HDEL", keyspace.QUARANTINE_RAW, id)
+            pipeline.idempotent_call("HDEL", keyspace.QUARANTINE_META, id)
+        return int(pipeline.results[0]) == 1
+
+
 class Execution:
     def __init__(self, node_id, executor_id, raw):
         self.node_id = node_id
@@ -207,7 +338,7 @@ class Node:
     def __init__(self, identity, config=None):
         self.identity = identity
         self.config = _cfg(config)
-        self.attributes = dict(_pairs(self.config.redis_pool.call("HGETALL", keyspace.node(identity))))
+        self.attributes = dict(pairs(self.config.redis_pool.call("HGETALL", keyspace.node(identity))))
         self.info = json.loads(self.attributes.get("info", "{}"))
 
     hostname = property(lambda self: self.info.get("hostname"))
@@ -233,7 +364,7 @@ class Node:
 
     def executions(self):
         fields = self.config.redis_pool.call("HGETALL", keyspace.node_work(self.identity))
-        return [Execution(self.identity, executor, raw) for executor, raw in _pairs(fields)]
+        return [Execution(self.identity, executor, raw) for executor, raw in pairs(fields)]
 
 
 class Nodes:
@@ -268,7 +399,7 @@ class Claims:
 
     def __iter__(self):
         pool = self.config.redis_pool
-        for key in _scan(pool, f"{keyspace.PREFIX}:node:*:claims"):
+        for key in scan(pool, f"{keyspace.PREFIX}:node:*:claims"):
             for raw in pool.call("HVALS", key) or []:
                 yield ClaimInfo(raw)
 

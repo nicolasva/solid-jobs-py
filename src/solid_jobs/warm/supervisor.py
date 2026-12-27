@@ -138,6 +138,10 @@ class WarmPool:
         self._stopping.set()
         if self._listener is not None:
             try:
+                self._listener.shutdown(socket.SHUT_RDWR)  # on Linux, close() does not wake up the thread that accepts
+            except OSError:
+                pass  # not needed on macOS, which refuses it
+            try:
                 self._listener.close()
             except OSError:
                 pass

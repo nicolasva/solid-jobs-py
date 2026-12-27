@@ -6,7 +6,7 @@ from . import keyspace
 TIMEOUT_MS = 30_000
 FIELD = "_solid_jobs_publication"
 Entry = namedtuple("Entry", "key publication owner")
-RELEASE = """
+RELEASE = """\
 local released = 0
 for index, key in ipairs(KEYS) do
   if redis.call("get", key) == ARGV[index] then
@@ -30,7 +30,7 @@ def release(redis_pool, entries):
     entries = list(entries)
     if not entries:
         return 0
-    return redis_pool.call(
+    return redis_pool.idempotent_call(
         "EVAL", RELEASE, len(entries),
         *[entry.key for entry in entries], *[entry.owner for entry in entries],
     )

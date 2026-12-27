@@ -2,13 +2,15 @@ import argparse
 import importlib
 import json
 import logging
+import os
 import signal
 import sys
 import threading
 import tomllib
+import traceback
 from pathlib import Path
 
-from . import settings
+from . import gateway, settings
 from .conductor import Conductor
 from .version import VERSION
 
@@ -29,6 +31,8 @@ def _parser():
     parser.add_argument("--channel", action="append", default=[], help="channel name or name,weight")
     parser.add_argument("-t", "--timeout", type=float, help="graceful shutdown timeout in seconds")
     parser.add_argument("--redis-url", help="Redis URL used by the solid-redis sidecar")
+    parser.add_argument("--backend", help="where the jobs are stored: redis (default) or solid_engine")
+    parser.add_argument("--engine-url", help="SolidEngine server: unix:///path/to.sock or tcp://host:port")
     parser.add_argument("--warm-workers", type=int, help="enable the Warm IPC Pool with N persistent Python processes")
     parser.add_argument("--warm-require", action="append", default=[],
                         help="module preloaded in the warm workers only (never imported in subinterpreters)")
@@ -62,6 +66,16 @@ def main(argv=None):
     url = options.redis_url or values.get("redis_url") or values.get("redis", {}).get("url")
     if url:
         config.redis_url = url
+    engine_url = options.engine_url or values.get("engine_url") or values.get("url")
+    if engine_url:
+        config.url = engine_url
+    if values.get("backends"):
+        config.backends = values["backends"]
+    if values.get("channel_backends"):
+        config.channel_backends = values["channel_backends"]
+    backend = options.backend or values.get("backend")
+    if backend:
+        config.backend = backend
     concurrency = options.concurrency or values.get("concurrency")
     if concurrency:
         config.concurrency = concurrency
@@ -94,12 +108,36 @@ def main(argv=None):
             previous[name] = signal.signal(getattr(signal, name), handler)
     try:
         server.start()
+        channels = ", ".join(f"{name} ({config.backend_name_for(name)})" for name in config.channels)
+        config.logger.info("solid-jobs %s started: channels %s", VERSION, channels)
         _wait_for_shutdown(server, wake, state)
     finally:
         for name, old in previous.items():
             signal.signal(getattr(signal, name), old)
-        server.stop()
+        _stop(server)
     return 0
+
+
+def _stop(server):
+    try:
+        server.stop()
+    except BaseException:  # also a second Ctrl-C, which does not wait for the jobs
+        _end_now(server)
+    if server.abandoned:
+        _end_now(server)
+
+
+def _end_now(server):
+    """Python cannot end a subinterpreter that runs a job, and would wait for it or crash at its own end."""
+    if sys.exception() is not None:
+        traceback.print_exc()
+    server.config.logger.error("solid-jobs ends without %s; Recovery gives the jobs back",
+                               ", ".join(server.abandoned) or "waiting for its workers")
+    gateway.shutdown()
+    logging.shutdown()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(1)
 
 
 def _wait_for_shutdown(server, wake, state):
@@ -109,7 +147,7 @@ def _wait_for_shutdown(server, wake, state):
         while state["signals"]:
             if _handle(server, state["signals"].pop(0)):
                 return
-        remote = server.remote_signal()
+        remote = server.next_control_signal()
         if remote and _handle(server, f"SIG{remote}"):
             return
 

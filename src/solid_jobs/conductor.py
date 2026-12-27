@@ -5,22 +5,38 @@ import threading
 import time
 from concurrent import interpreters
 
-from . import settings
+from . import gateway, keyspace, settings, worker
 from .blueprint import Blueprint
 from .errors import Error, RedisError
 from .heartbeat import INTERVAL, Heartbeat
 from .recovery import call as recover
 from .timer import Timer
 from .warm import WarmPool
-from . import keyspace, worker
 
 STOP_GRACE = 5.0
-STOP_RESENDS = 3
 STARTUP_TIMEOUT = 30.0
+SIDECAR_CHECK = 1.0
+
+
+class _Member:
+    """A worker: its subinterpreter, the queue that commands it, and how it has ended."""
+
+    def __init__(self, name):
+        self.name = name
+        self.interpreter = interpreters.create()
+        self.control = interpreters.create_queue()
+        self.thread = None
+        self.ready = threading.Event()
+        self.boot_error = None
+        self.drained = threading.Event()  # nothing more to read from it
+        self.status = None  # None while it runs
+        self.counts = {}
 
 
 class Conductor:
-    """Runs N executor subinterpreters + a scheduler and heartbeat thread for one node.
+    """Runs N executor subinterpreters + a scheduler and a heartbeat thread for one node, and N subinterpreters per
+    backend that is not Redis (SolidEngine). Without a channel served by Redis, there is no scheduler, no heartbeat and no
+    Ruby sidecar.
 
     Redis traffic of every component goes through the Ruby solid-redis sidecar
     over a 0600 Unix socket; the workers hold no Redis client of their own.
@@ -31,19 +47,26 @@ class Conductor:
         self.stop_grace = stop_grace
         self.identity = self.config.identity
         self.started_at = time.time()
+        # The names of the parts that the last stop() could not end. One of them may still be running a job, and Python
+        # cannot end it: this process has to.
+        self.abandoned = []
+        self._control_failed = False
         self._reset()
 
     def _reset(self):
         self._started = False
-        self._workers = []
-        self._threads = []
-        self._controls = []
-        self._heartbeat_queue = None
-        self._stop_background = threading.Event()
-        self._quiet = threading.Event()
+        self._members = []
+        self._threads = {}
+        self._messages = None
+        self._requests = queue.SimpleQueue()
+        self._stop_scheduler = threading.Event()
+        self._stop_messages = threading.Event()
         self._stop_heartbeat = threading.Event()
-        self._worker_failures = {}
+        self._quiet = threading.Event()
         self._warm_pool = None
+        self._work = {}
+        self._counts = threading.Lock()
+        self._processed = self._failed = 0
 
     def running(self):
         return self._started
@@ -51,53 +74,73 @@ class Conductor:
     def start(self):
         if self._started:
             raise Error("Conductor is already running")
+        if self.abandoned:
+            raise Error(f"Conductor cannot start again: its last stop did not end {', '.join(self.abandoned)}")
+        self._reset()
         config = self.config
-        paths_list = [path for path in sys.path if path]
-        paths = json.dumps(paths_list)
+        paths = [path for path in sys.path if path]
         try:
-            self._start_warm_pool(paths_list)
+            self._start_warm_pool(paths)
             snapshot = config.snapshot()
-            recover(config)
-            self._heartbeat_queue = interpreters.create_queue()
-            ready = interpreters.create_queue()
-            self._start_heartbeat(snapshot)
-            for processor_id in range(config.concurrency):
-                self._start_worker(snapshot, paths, processor_id, ready)
-            self._start_scheduler(snapshot)
-            self._await_ready(ready, config.concurrency)
+            self._messages = interpreters.create_queue()
+            self._spawn("messages", self._read_messages)
+            self._spawn("sidecars", self._keep_sidecars)
+            if config.redis_channel_entries:
+                recover(config)
+                self._start_heartbeat(snapshot)
+                for processor_id in range(config.concurrency):
+                    self._start_worker(f"worker {processor_id}", processor_id, None, snapshot, paths)
+                self._start_scheduler(snapshot)
+            self._start_backend_workers(snapshot, paths)
+            self._await_ready()
         except BaseException:
-            self._abort()
+            self._shut_down(self.stop_grace)
             raise
+        self._tell("start")
         self._started = True
         config.fire("startup", self)
         return self
 
     def quiet(self):
         if self._started:
-            for control in self._controls:
-                control.put("quiet")
+            self._tell("quiet")
             self._quiet.set()
             self.config.fire("quiet", self)
         return self
 
     def stop(self):
+        """Returns ``{"status": ..., "processed": ..., "failed": ...}`` for each worker.
+
+        All workers are told at once and have the same time to end: ``shutdown_timeout`` for the job in progress, which is
+        then interrupted, and the grace. The heartbeat comes last: without it, another server would take the jobs that
+        still run here. What does not end is ``abandoned``.
+        """
         if not self._started:
             return []
-        for control in self._controls:
-            control.put("stop")
-        self._stop_background.set()
-        deadline = self.config.shutdown_timeout + self.stop_grace
-        results = [self._await_worker(index, deadline) for index in range(len(self._workers))]
-        self._stop_heartbeat.set()
-        for thread in self._threads:
-            thread.join(deadline)
-        self._stop_warm_pool()
-        self._teardown()
+        results = self._shut_down(self.config.shutdown_timeout + self.stop_grace)
         self.config.fire("shutdown", self)
         return results
 
+    def next_control_signal(self):
+        """The next signal that ``Node.request_control`` has sent to this server, or None. An outage of Redis does not end
+        the server: it is reported once, until Redis answers again."""
+        try:
+            signal = self.remote_signal()
+            self._control_failed = False
+            return signal
+        except RedisError as error:
+            if not self._control_failed:
+                self.config.logger.warning("Redis control signals failed, retrying: %s: %s", type(error).__name__, error)
+            self._control_failed = True
+            return None
+
     def remote_signal(self):
+        if not self.config.redis_channel_entries:
+            return None
         return self.config.redis_pool.call("RPOP", keyspace.node_signals(self.identity))
+
+    def warm_pool_stats(self):
+        return self._warm_pool.stats() if self._warm_pool else None
 
     def _start_warm_pool(self, paths):
         options = self.config.warm_pool
@@ -107,152 +150,207 @@ class Conductor:
         self._warm_pool.start(self.config.snapshot(for_warm_worker=True), paths)
         self.config.warm_socket = self._warm_pool.socket_path
 
-    def warm_pool_stats(self):
-        return self._warm_pool.stats() if self._warm_pool else None
-
     def _stop_warm_pool(self):
         if self._warm_pool is not None:
             self._warm_pool.stop()
             self._warm_pool = None
             self.config.warm_socket = None
 
-    def _start_worker(self, snapshot, paths, processor_id, ready):
-        interpreter = interpreters.create()
-        control = interpreters.create_queue()
-        interpreter.prepare_main(snapshot=snapshot, processor_id=processor_id, control=control,
-                                 heartbeat=self._heartbeat_queue, ready=ready, paths=paths)
-        outcome = {}
+    def _start_backend_workers(self, snapshot, paths):
+        """The channels of each other backend have their own workers, each with its own connection to the engine."""
+        groups = {}
+        for channel, weight in self.config.engine_channel_entries:
+            groups.setdefault(self.config.backend_name_for(channel), []).append((channel, weight))
+        for name, channels in groups.items():
+            backend = json.dumps([name, channels])
+            for processor_id in range(self.config.concurrency):
+                self._start_worker(f"worker {name}:{processor_id}", processor_id, backend, snapshot, paths)
 
-        def run():
-            try:
-                interpreter.exec(worker.WORKER_CODE)
-                outcome["status"] = "stopped"
-            except BaseException as error:  # ExecutionFailed carries the worker traceback
-                outcome["status"] = "crashed"
-                outcome["error"] = error
-                self.config.logger.error("SolidJobs worker %s crashed: %s", processor_id, error)
+    def _start_worker(self, name, processor_id, backend, snapshot, paths):
+        member = _Member(name)
+        member.interpreter.prepare_main(
+            snapshot=snapshot, name=name, processor_id=processor_id, backend=backend, control=member.control,
+            messages=self._messages, paths=json.dumps(paths))
+        member.thread = threading.Thread(target=self._run_worker, args=(member,), name=f"solid-jobs-{name}", daemon=True)
+        self._members.append(member)
+        member.thread.start()
 
-        thread = threading.Thread(target=run, name=f"solid-jobs-worker-{processor_id}", daemon=True)
-        thread.start()
-        self._workers.append((interpreter, thread, outcome))
-        self._controls.append(control)
+    def _run_worker(self, member):
+        status = "stopped"
+        try:
+            member.interpreter.exec(worker.WORKER_CODE)
+        except BaseException as error:  # ExecutionFailed carries the worker traceback
+            status = "crashed"
+            self.config.logger.error("SolidJobs %s crashed: %s", member.name, error)
+        member.status = status
+        self._messages.put(("drained", member.name))
+        member.drained.wait(self.stop_grace)  # what an interpreter has sent vanishes with it
+        try:
+            member.interpreter.close()  # here, because it waits for the threads that the jobs have left
+        except Exception as error:
+            self.config.logger.warning("SolidJobs %s did not end properly: %s", member.name, error)
 
     def _start_heartbeat(self, snapshot):
-        local = Blueprint.from_snapshot(snapshot)
-        heartbeat = Heartbeat(local, self.identity, self.started_at, self.config.concurrency)
+        heartbeat = Heartbeat(Blueprint.from_snapshot(snapshot), self.identity, self.started_at, self.config.concurrency)
         # Publish liveness before workers/scheduler start, so recovery never treats this node as dead.
         heartbeat.beat(self._quiet.is_set())
+        self._spawn("heartbeat", self._keep_beating, heartbeat)
 
-        def loop():
-            work, processed, failed, next_beat = {}, 0, 0, 0.0
+    def _keep_beating(self, heartbeat):
+        while not self._stop_heartbeat.wait(INTERVAL):
             try:
-                while not self._stop_heartbeat.is_set():
-                    try:
-                        message = self._heartbeat_queue.get_nowait()
-                    except queue.Empty:
-                        message = None
-                        self._stop_heartbeat.wait(0.05)
-                    while message is not None:
-                        event, *arguments = message
-                        if event == "work":
-                            work[str(arguments[0])] = arguments[1]
-                        elif event == "done":
-                            work.pop(str(arguments[0]), None)
-                        elif event == "stats":
-                            processed += arguments[0]
-                            failed += arguments[1]
-                        try:
-                            message = self._heartbeat_queue.get_nowait()
-                        except queue.Empty:
-                            message = None
-                    if time.monotonic() >= next_beat:
-                        try:
-                            heartbeat.beat(self._quiet.is_set(), work, processed, failed)
-                            processed = failed = 0
-                        except RedisError as error:
-                            local.logger.warning("Redis heartbeat failed, retrying: %s: %s",
-                                                 type(error).__name__, error)
-                        next_beat = time.monotonic() + INTERVAL
-                try:
-                    heartbeat.beat(self._quiet.is_set(), work, processed, failed)
-                    heartbeat.cleanup()
-                except RedisError as error:
-                    local.logger.warning("Redis heartbeat cleanup failed: %s: %s", type(error).__name__, error)
-            finally:
-                local.close()
+                self._beat(heartbeat)
+            except Exception as error:
+                self.config.logger.warning("Redis heartbeat failed, retrying: %s: %s", type(error).__name__, error)
+        try:
+            self._beat(heartbeat)
+            heartbeat.cleanup()
+        except Exception as error:
+            self.config.logger.warning("Redis heartbeat cleanup failed: %s: %s", type(error).__name__, error)
+        finally:
+            heartbeat.config.close()
 
-        self._spawn(loop, "solid-jobs-heartbeat")
+    def _beat(self, heartbeat):
+        with self._counts:
+            processed, failed = self._processed, self._failed
+            self._processed = self._failed = 0
+        try:
+            heartbeat.beat(self._quiet.is_set(), dict(self._work), processed, failed)
+        except BaseException as error:
+            if not getattr(error, "outcome_unknown", False):  # otherwise Redis may have counted them already
+                self._count(processed, failed)
+            raise
+
+    def _count(self, processed, failed):
+        with self._counts:
+            self._processed += processed
+            self._failed += failed
 
     def _start_scheduler(self, snapshot):
         timer = Timer(Blueprint.from_snapshot(snapshot))
-        self._spawn(lambda: timer.run(stop=self._stop_background.is_set), "solid-jobs-scheduler")
+        self._spawn("scheduler", timer.run, self._stop_scheduler.is_set)
 
-    def _spawn(self, target, name):
-        thread = threading.Thread(target=target, name=name, daemon=True)
+    def _spawn(self, name, target, *arguments):
+        thread = threading.Thread(target=target, args=arguments, name=f"solid-jobs-{name}", daemon=True)
+        self._threads[name] = thread
         thread.start()
-        self._threads.append(thread)
 
-    def _await_ready(self, ready, expected):
-        deadline = time.monotonic() + STARTUP_TIMEOUT
-        seen = 0
-        while seen < expected:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise Error(f"SolidJobs workers did not start within {STARTUP_TIMEOUT}s")
+    def _read_messages(self):
+        while True:
+            last = self._stop_messages.wait(worker.POLL)
+            for event, *details in worker.drain(self._messages):
+                self._receive(event, *details)
+            if last:
+                return
+
+    def _receive(self, event, *details):
+        if event == "work":
+            self._work[str(details[0])] = details[1]
+        elif event == "done":
+            self._work.pop(str(details[0]), None)
+        elif event == "stats":
+            self._count(*details)
+        elif event == "gateway":
+            self._requests.put(details)
+        elif event == "booted":
+            member = self._member(details[0])
+            member.boot_error = details[1]
+            member.ready.set()
+        elif event == "ended":
+            name, processed, failed = details
+            self._member(name).counts = {"processed": processed, "failed": failed}
+        elif event == "drained":
+            self._member(details[0]).drained.set()
+
+    def _member(self, name):
+        return next(member for member in self._members if member.name == name)
+
+    def _keep_sidecars(self):
+        """Starts the sidecar of another Redis when a worker asks for it, and starts the ones that died again: they keep
+        their socket path, and the workers reconnect on their next request."""
+        failing, check_at = False, time.monotonic() + SIDECAR_CHECK
+        while True:
             try:
-                status, processor_id, detail = ready.get_nowait()
+                request = self._requests.get(timeout=max(check_at - time.monotonic(), 0.001))
             except queue.Empty:
-                time.sleep(0.02)
+                failing = self._revive_sidecars(failing)
+                check_at = time.monotonic() + SIDECAR_CHECK
                 continue
-            if status == "failed":
-                raise Error(f"SolidJobs worker {processor_id} failed to boot: {detail}")
-            seen += 1
+            if request is None:
+                return
+            self._open_gateway(*request)
 
-    def _await_worker(self, index, deadline):
-        interpreter, thread, outcome = self._workers[index]
-        resends = 0
-        end = time.monotonic() + deadline
-        while thread.is_alive():
-            thread.join(0.1)
-            if thread.is_alive() and time.monotonic() >= end:
-                if resends >= STOP_RESENDS:
-                    self.config.logger.error("SolidJobs worker %s did not stop; abandoning it", index)
-                    self._fence_abandoned()
-                    return {"status": "abandoned"}
-                resends += 1
-                self.config.logger.warning(
-                    "SolidJobs worker %s did not stop within %ss, re-sending stop (%s/%s)",
-                    index, deadline, resends, STOP_RESENDS)
-                self._controls[index].put("stop")
-                end = time.monotonic() + deadline
-        return {"status": outcome.get("status", "stopped")}
+    def _revive_sidecars(self, failing):
+        try:
+            revived = gateway.revive()
+        except Exception as error:
+            if not failing:
+                self.config.logger.error("SolidJobs sidecar restart failed, trying again: %s", error)
+            return True
+        if revived:
+            self.config.logger.warning("SolidJobs restarted %d dead Ruby sidecar(s)", revived)
+        return False
 
-    def _fence_abandoned(self):
-        """Requeue claims of workers we could not stop; their late ack is rejected by the claim token."""
+    def _open_gateway(self, name, request, redis_url):
+        try:
+            answer = (request, gateway.ensure(redis_url, self.config.ruby_command), None)
+        except Exception as error:
+            answer = (request, None, str(error))
+        self._member(name).control.put(answer)
+
+    def _await_ready(self):
+        deadline = time.monotonic() + STARTUP_TIMEOUT
+        for member in self._members:
+            while not member.ready.wait(worker.POLL):
+                if member.status == "crashed":
+                    raise Error(f"SolidJobs {member.name} crashed during its boot")
+                if time.monotonic() >= deadline:
+                    raise Error(f"SolidJobs workers did not start within {STARTUP_TIMEOUT}s")
+            if member.boot_error is not None:
+                raise Error(f"SolidJobs {member.name} failed to boot: {member.boot_error}")
+
+    def _tell(self, command):
+        for member in self._members:
+            member.control.put(command)
+
+    def _shut_down(self, timeout):
+        self._stop_scheduler.set()
+        self._tell("stop")
+        deadline = time.monotonic() + timeout
+        for member in self._members:
+            if not self._ended(member.name, member.thread, deadline):
+                member.status = "abandoned"
+        self._end("scheduler", deadline)
+        # Not while a worker may still run its job: another one would run it at the same time.
+        if not self.abandoned and any(member.status != "stopped" for member in self._members):
+            self._give_back_claims()
+        self._stop_messages.set()
+        self._end("messages", deadline)
+        self._stop_heartbeat.set()
+        self._end("heartbeat", max(deadline, time.monotonic() + self.stop_grace))
+        self._stop_warm_pool()
+        self._requests.put(None)
+        self.config.close()
+        self._started = False
+        return [{"status": member.status, **member.counts} for member in self._members]
+
+    def _end(self, name, deadline):
+        if name in self._threads:
+            self._ended(name, self._threads[name], deadline)
+
+    def _ended(self, name, thread, deadline):
+        thread.join(max(deadline - time.monotonic(), 0.1))
+        if not thread.is_alive():
+            return True
+        self.config.logger.error("SolidJobs %s did not stop; abandoning it", name)
+        self.abandoned.append(name)
+        return False
+
+    def _give_back_claims(self):
+        """Requeues the claims of the workers that did not end by themselves."""
+        if not self.config.redis_channel_entries:
+            return
         try:
             recover(self.config, dead_identities=(self.identity,))
         except RedisError as error:
-            self.config.logger.warning("Could not requeue abandoned claims: %s", error)
-
-    def _teardown(self):
-        for interpreter, thread, _ in self._workers:
-            if not thread.is_alive():
-                try:
-                    interpreter.close()
-                except Exception:
-                    pass
-        self.config.close()
-        self._reset()
-
-    def _abort(self):
-        self._stop_background.set()
-        self._stop_heartbeat.set()
-        for control in self._controls:
-            try:
-                control.put("stop")
-            except Exception:
-                pass
-        for _, thread, _ in self._workers:
-            thread.join(2)
-        self._stop_warm_pool()
-        self._teardown()
+            self.config.logger.warning("Could not requeue the claims of this node: %s", error)

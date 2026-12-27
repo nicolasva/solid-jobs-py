@@ -121,6 +121,10 @@ def main(argv=None):
     options = parser.parse_args(argv)
 
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    for name in ("SIGTERM", "SIGHUP", "SIGTSTP"):
+        # A signal that reaches all the processes at once (systemd, Heroku) is for the server, which ends this one after
+        # its job. Not SIG_IGN: the programs that a job starts would inherit it.
+        signal.signal(getattr(signal, name), lambda _number, _frame: None)
     sock = socket.socket(fileno=options.fd)
     sock.setblocking(True)
     worker = Worker(sock, protocol.serializer(options.serializer))

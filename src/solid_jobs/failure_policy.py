@@ -1,19 +1,109 @@
+import json
+import math
 import random
 import time
 
 from . import keyspace
+from .errors import ExecutionHalt
 from .instrumentation import emit
-from .utilities import constantize, dump_json, realtime_milliseconds
+from .utilities import constantize, dump_json, readable_text, realtime_milliseconds
+
+
+def error_class(error):
+    return type(error).__qualname__
+
+
+def error_message(error):
+    """It is stored in the job, and its text belongs to the application."""
+    try:
+        return readable_text(error)
+    except Exception:
+        return "(its message cannot be read)"
+
+
+def _directly(work):
+    return work()
+
+
+def _resolve_task(payload, application):
+    try:
+        return application(lambda: constantize(payload["task"]))
+    except ExecutionHalt:
+        raise
+    except BaseException:  # whatever its module raises
+        return None
+
+
+def _call_task(config, payload, name, application, *arguments):
+    """The code of the application cannot end the decision: the job would run again, or never be stored."""
+    callback = getattr(_resolve_task(payload, application), name, None)
+    if callback is None:
+        return None
+    try:
+        return application(lambda: callback(*arguments))
+    except ExecutionHalt:
+        raise
+    except BaseException as error:
+        config.logger.error("SolidJobs: %s of %s failed for job %s: %s: %s", name, payload.get("task"),
+                            payload.get("id"), error_class(error), error_message(error))
+        return None
+
+
+def retry_decision(config, payload, failure_count, error, application=_directly):
+    """The delay in seconds, ``"drop"`` or ``"archive"`` if the task decides, otherwise None."""
+    value = _call_task(config, payload, "retry_delay", application, failure_count, error, payload)
+    if isinstance(value, str) and value in ("drop", "archive"):
+        return value
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        delay = float(value)
+    except OverflowError:
+        delay = math.inf
+    if math.isfinite(delay):
+        return delay
+    # Redis refuses NaN, and an infinite delay never ends.
+    config.logger.warning("SolidJobs: %s returned the retry delay %s; the default delay is used",
+                          payload.get("task"), delay)
+    return None
+
+
+def final_failure(config, payload, error, application=_directly):
+    _call_task(config, payload, "after_final_failure", application, payload, error)
+
+
+def backoff(config, failure_count):
+    try:
+        growth = 2.0 ** (failure_count - 1)
+    except OverflowError:
+        growth = math.inf
+    ceiling = min(float(config.retry_base_delay) * growth, float(config.retry_max_delay))
+    return ceiling / 2 + random.random() * ceiling / 2
+
+
+def retry_allowed(payload, failure_count, since_ms):
+    if payload.get("retry_within") is not None:
+        return time.time() - float(since_ms) / 1_000 < float(payload["retry_within"])
+    return failure_count <= int(payload.get("max_failures") or 0)
 
 
 class FailurePolicy:
-    """Decides retry / drop / archive for a failed envelope. Returns the next attempt time or None."""
+    """Decides retry / drop / archive for a failed envelope. Returns the next attempt time or None.
 
-    def __init__(self, config, payload, error, telemetry_attributes=None):
+    ``settle(write)`` repeats the write until Redis has confirmed it. The write is the same each time, so the job is
+    stored once, and the callbacks of the task are not called again. ``application(work)`` runs the code of the
+    application, see ``Interruptible``. ``stored`` is the JSON of the job.
+    """
+
+    def __init__(self, config, payload, error, telemetry_attributes=None, settle=_directly, application=_directly,
+                 stored=None):
         self.config = config
         self.payload = payload
         self.error = error
         self.telemetry = telemetry_attributes or {}
+        self.settle = settle
+        self.application = application
+        self.stored = stored
 
     @classmethod
     def call(cls, **kwargs):
@@ -23,76 +113,60 @@ class FailurePolicy:
         payload = dict(self.payload)
         now = time.time()
         now_ms = realtime_milliseconds()
-        failure_count = int(payload.get("failure_count", 0)) + 1
-        payload["exception_message"] = str(self.error)
-        payload["exception_type"] = type(self.error).__qualname__
+        failure_count = int(payload.get("failure_count") or 0) + 1
+        payload["exception_message"] = error_message(self.error)
+        payload["exception_type"] = error_class(self.error)
         payload.setdefault("first_failed_ms", now_ms)
         payload["last_failed_ms"] = now_ms
         payload["failure_count"] = failure_count
         if payload.get("retry_channel"):
             payload["channel"] = payload["retry_channel"]
 
-        if self._retry_allowed(payload, failure_count, now):
-            decision = self._retry_decision(payload, failure_count)
+        if retry_allowed(payload, failure_count, payload["first_failed_ms"]):
+            decision = retry_decision(self.config, payload, failure_count, self.error, self.application)
             if decision == "drop":
-                self._emit_dead(payload)
+                self._emit("dead", payload)
                 return None
             if decision == "archive":
                 return self._archive(payload, now)
-            next_attempt = now + (decision if decision is not None else self._retry_delay(failure_count))
-            self.config.redis_pool.call("ZADD", keyspace.RETRIES, next_attempt, dump_json(payload))
-            emit(self.config, "retry_scheduled", payload, **self.telemetry,
-                 error_class=type(self.error).__qualname__, error_message=str(self.error))
+            next_attempt = now + (decision if decision is not None else backoff(self.config, failure_count))
+            member = self._member(payload)
+            self.settle(lambda: self.config.redis_pool.idempotent_call("ZADD", keyspace.RETRIES, next_attempt, member))
+            self._emit("retry_scheduled", payload)
             self.config.logger.info("retry scheduled for %s", payload.get("id"))
             return next_attempt
 
-        self._invoke_final_failure(payload)
+        final_failure(self.config, payload, self.error, self.application)
         self._archive(payload, now)
         self.config.logger.info("task discarded: %s", payload.get("id"))
         return None
 
-    def _retry_allowed(self, payload, failure_count, now):
-        if payload.get("retry_within") is not None:
-            first_failure = float(payload["first_failed_ms"]) / 1_000
-            return now - first_failure < float(payload["retry_within"])
-        return failure_count <= int(payload.get("max_failures", 0))
-
-    def _retry_delay(self, failure_count):
-        ceiling = min(float(self.config.retry_base_delay) * (2 ** (failure_count - 1)),
-                      float(self.config.retry_max_delay))
-        return ceiling / 2 + random.random() * ceiling / 2
-
-    def _retry_decision(self, payload, failure_count):
-        task = self._resolve_task(payload)
-        if task is None:
-            return None
-        value = task.retry_delay(failure_count, self.error, payload)
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            return value
-        return value if value in ("drop", "archive") else None
-
-    def _invoke_final_failure(self, payload):
-        task = self._resolve_task(payload)
-        if task is not None:
-            task.after_final_failure(payload, self.error)
-
-    @staticmethod
-    def _resolve_task(payload):
+    def _member(self, payload):
         try:
-            return constantize(payload["task"])
-        except (NameError, ImportError, AttributeError, KeyError):
-            return None
+            return dump_json(payload)
+        except (TypeError, ValueError):
+            if self.stored is None:
+                raise
+            # The job has put something into its arguments that JSON does not know. They go back as they were published.
+            return dump_json({**payload, "arguments": json.loads(self.stored)["arguments"]})
 
     def _archive(self, payload, timestamp):
-        with self.config.redis_pool.pipelined() as pipeline:
-            pipeline.call("ZADD", keyspace.DISCARDED, timestamp, dump_json(payload))
-            pipeline.call("ZREMRANGEBYSCORE", keyspace.DISCARDED, "-inf",
-                          timestamp - self.config.discarded_retention)
-            pipeline.call("ZREMRANGEBYRANK", keyspace.DISCARDED, 0, -(self.config.discarded_limit + 1))
-        self._emit_dead(payload)
-        return pipeline.results
+        member = self._member(payload)
 
-    def _emit_dead(self, payload):
-        emit(self.config, "dead", payload, **self.telemetry,
-             error_class=type(self.error).__qualname__, error_message=str(self.error))
+        def write():
+            with self.config.redis_pool.pipelined() as pipeline:
+                pipeline.idempotent_call("ZADD", keyspace.DISCARDED, timestamp, member)
+                pipeline.idempotent_call("ZREMRANGEBYSCORE", keyspace.DISCARDED, "-inf",
+                                         timestamp - self.config.discarded_retention)
+                pipeline.idempotent_call("ZREMRANGEBYRANK", keyspace.DISCARDED, 0,
+                                         -(self.config.discarded_limit + 1))
+            return pipeline.results
 
+        results = self.settle(write)
+        self._emit("dead", payload)
+        return results
+
+    def _emit(self, event, payload):
+        self.application(lambda: emit(
+            self.config, event, payload, **self.telemetry, error_class=error_class(self.error),
+            error_message=error_message(self.error)))

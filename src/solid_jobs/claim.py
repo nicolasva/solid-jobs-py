@@ -7,21 +7,70 @@ from typing import Any
 
 from . import keyspace, publication_barrier
 from .instrumentation import emit, worker_attributes
-from .errors import RedisCommandError
 from .utilities import run_script, sha1
 
 TIMEOUT = 0.25
-_FIELD = publication_barrier.FIELD
 
-RESERVE = """
-local payload = redis.call("rpop", KEYS[1])
-if not payload then
+# How many jobs a claim looks at, and after how long a whole row of them that waits for its publication is taken for an
+# abandoned batch.
+LOOK_AHEAD = 20
+ABANDONED_AFTER_MS = 5_000
+
+
+def _script(text):
+    return (text.replace("__FIELD__", publication_barrier.FIELD).replace("__LOOK_AHEAD__", str(LOOK_AHEAD))
+            .replace("__FRESH_MS__", str(publication_barrier.TIMEOUT_MS - ABANDONED_AFTER_MS)))
+
+
+# Takes the oldest job of the channel whose publication is finished. A job that still has its barrier keeps its place:
+# its publisher is at work, or it has gone and the barrier will expire. Only a row of LOOK_AHEAD such jobs could stop the
+# channel until then: once abandoned, it goes behind the others. The next jobs are only read until one can be taken, so
+# an error loses none of them. Recovery names the barrier of a job without a publication field after the bytes of the job.
+TAKE = _script("""\
+local function take(prefix)
+  local barrier
+  local function published(payload)
+    local job = cjson.decode(payload)
+    barrier = prefix .. (job["__FIELD__"] or redis.sha1hex(payload))
+    if redis.call("exists", barrier) == 0 then
+      return job
+    end
+  end
+
+  local payload = redis.call("rpop", KEYS[1])
+  if not payload then
+    return nil
+  end
+  local job = published(payload)
+  if job then
+    return payload, job
+  end
+  redis.call("rpush", KEYS[1], payload)
+
+  for index = 2, __LOOK_AHEAD__ do
+    payload = redis.call("lindex", KEYS[1], -index)
+    if not payload then
+      return nil
+    end
+    local readable, next_job = pcall(published, payload)
+    if readable and next_job then
+      redis.call("lrem", KEYS[1], -1, payload)
+      return payload, next_job
+    end
+  end
+
+  if redis.call("pttl", barrier) < __FRESH_MS__ then
+    for _ = 1, __LOOK_AHEAD__ do
+      redis.call("lpush", KEYS[1], redis.call("rpop", KEYS[1]))
+    end
+  end
   return nil
 end
-local job = cjson.decode(payload)
-local publication = job["__FIELD__"]
-if publication and redis.call("exists", ARGV[5] .. publication) == 1 then
-  redis.call("rpush", KEYS[1], payload)
+""")
+
+RESERVE = TAKE + """\
+local payload, job = take(ARGV[5])
+if not payload then
   return nil
 end
 
@@ -38,23 +87,13 @@ local metadata = {
 }
 redis.call("hset", KEYS[3], ARGV[3], cjson.encode(metadata))
 return {payload, attempt}
-""".replace("__FIELD__", _FIELD)
+"""
 
-POP_READY = """
-local payload = redis.call("rpop", KEYS[1])
-if not payload then
-  return nil
-end
-local job = cjson.decode(payload)
-local publication = job["__FIELD__"]
-if publication and redis.call("exists", ARGV[1] .. publication) == 1 then
-  redis.call("rpush", KEYS[1], payload)
-  return nil
-end
-return payload
-""".replace("__FIELD__", _FIELD)
+POP_READY = TAKE + """\
+return (take(ARGV[1]))
+"""
 
-REGISTER = """
+REGISTER = """\
 local attempt = redis.call("hincrby", KEYS[2], ARGV[1], 1)
 local metadata = cjson.decode(ARGV[3])
 metadata["attempt"] = attempt
@@ -62,7 +101,7 @@ redis.call("hset", KEYS[1], ARGV[2], cjson.encode(metadata))
 return attempt
 """
 
-ACK = """
+ACK = """\
 local metadata = redis.call("hget", KEYS[2], ARGV[2])
 if not metadata then
   return 0
@@ -78,7 +117,7 @@ end
 return removed
 """
 
-REQUEUE = """
+REQUEUE = """\
 local metadata = redis.call("hget", KEYS[2], ARGV[2])
 if not metadata then
   return 0
@@ -94,14 +133,31 @@ redis.call("hdel", KEYS[2], ARGV[2])
 return removed
 """
 
-RESERVE_SHA, POP_READY_SHA, REGISTER_SHA, ACK_SHA, REQUEUE_SHA = (
-    sha1(script) for script in (RESERVE, POP_READY, REGISTER, ACK, REQUEUE))
+# ACK, then RESERVE with its own keys and arguments. In one script, both run or none does: as two commands, a Redis that
+# has restarted could know only the second script, and the finished job would run again.
+ACK_AND_RESERVE = """\
+local acknowledged = 0
+local held = redis.call("hget", KEYS[3], ARGV[3])
+if held and cjson.decode(held)["claim_token"] == ARGV[7] then
+  acknowledged = redis.call("lrem", KEYS[2], 1, ARGV[6])
+  redis.call("hdel", KEYS[3], ARGV[3])
+  if acknowledged > 0 then
+    redis.call("hdel", KEYS[4], ARGV[8])
+  end
+end
+local function reserve()
+""" + RESERVE + """end
+return {acknowledged, reserve()}
+"""
+
+RESERVE_SHA, POP_READY_SHA, REGISTER_SHA, ACK_SHA, REQUEUE_SHA, ACK_AND_RESERVE_SHA = (
+    sha1(script) for script in (RESERVE, POP_READY, REGISTER, ACK, REQUEUE, ACK_AND_RESERVE))
 
 
 @dataclass
 class ClaimRecord:
     channel: str
-    payload: str
+    payload: str | bytes  # the exact bytes of the job: bytes when they are not valid UTF-8
     envelope: dict
     redis_pool: Any
     claimed_key: str | None
@@ -110,23 +166,26 @@ class ClaimRecord:
     claim_token: str | None
     attempt: int | None
 
-    def ack_arguments(self):
-        return ([self.claimed_key, self.claims_key, keyspace.ATTEMPTS],
-                [self.payload, self.executor_field, self.claim_token, self.envelope["id"]])
+    @property
+    def id(self):
+        return self.envelope["id"]
 
+    # ACK and REQUEUE only act for the claim token that they carry, so they are safe to repeat. The RPUSH of an
+    # unreliable claim is not.
     def complete(self):
         if self.claimed_key:
-            keys, arguments = self.ack_arguments()
-            return int(run_script(self.redis_pool, ACK, ACK_SHA, keys, *arguments)) == 1
+            removed = run_script(
+                self.redis_pool, ACK, ACK_SHA, [self.claimed_key, self.claims_key, keyspace.ATTEMPTS],
+                self.payload, self.executor_field, self.claim_token, self.id, idempotent=True)
+            return int(removed) == 1
         return True
 
     def requeue(self):
         destination = keyspace.channel(self.channel)
         if self.claimed_key:
             removed = run_script(
-                self.redis_pool, REQUEUE, REQUEUE_SHA,
-                [self.claimed_key, self.claims_key, destination],
-                self.payload, self.executor_field, self.claim_token)
+                self.redis_pool, REQUEUE, REQUEUE_SHA, [self.claimed_key, self.claims_key, destination],
+                self.payload, self.executor_field, self.claim_token, idempotent=True)
             return int(removed) == 1
         self.redis_pool.call("RPUSH", destination, self.payload)
         return True
@@ -138,7 +197,7 @@ class Claim:
         self.redis_pool = config.redis_pool
         self.channel_order = config.channel_order
         reliable = config.reliable_fetch
-        self.channels = [keyspace.channel(name) for name, weight in config.channel_entries
+        self.channels = [keyspace.channel(name) for name, weight in config.redis_channel_entries
                          for _ in range(weight)]
         self.channel_names = {key: key[len(keyspace.CHANNEL_PREFIX):] for key in self.channels}
         self.available_channels = self.channels
@@ -151,7 +210,6 @@ class Claim:
         self.channel_index = 0
         self.check_claimed = bool(self.claimed_key)
         self.pending = None
-        self.scripts_loaded = False
 
     def defer_ack(self, record, on_result):
         """Hold the acknowledgement so the next reservation sends it in the same Redis round trip.
@@ -166,22 +224,24 @@ class Claim:
         self.pending = (record, on_result)
 
     def flush(self):
-        pending, self.pending = self.pending, None
-        if pending is None:
+        """The acknowledgement stays pending until Redis has confirmed it. Its job does not run again meanwhile, and no
+        other one is reserved."""
+        if self.pending is None:
             return
-        record, on_result = pending
+        record, on_result = self.pending
         try:
             acknowledged = record.complete()
         except Exception:
             self.connection_failed()
             raise
+        self.pending = None
         on_result(acknowledged)
 
     def next(self):
         if self.check_claimed:
             self.flush()
             self.check_claimed = False
-            payload = self.redis_pool.call("LINDEX", self.claimed_key, -1)
+            payload = self.redis_pool.execute(["LINDEX", self.claimed_key, -1], exact=True)
             if payload:
                 return self._existing_claim(payload)
 
@@ -196,30 +256,35 @@ class Claim:
     def connection_failed(self):
         self.check_claimed = bool(self.claimed_key)
 
+    @staticmethod
+    def _envelope(payload):
+        text = payload.decode("utf-8", "replace") if isinstance(payload, bytes) else payload
+        return publication_barrier.strip(json.loads(text))
+
     def _record(self, payload, channel=None, claim_token=None, attempt=None):
-        envelope = publication_barrier.strip(json.loads(payload))
+        envelope = self._envelope(payload)
         channel = channel or envelope["channel"]
         if claim_token is None:
             claim_token, attempt = self._register(envelope, channel)
-        claim = ClaimRecord(
-            channel=channel, payload=payload, envelope=envelope, redis_pool=self.redis_pool,
-            claimed_key=self.claimed_key, claims_key=self.claims_key,
-            executor_field=self.executor_field, claim_token=claim_token, attempt=attempt)
+        claim = self._claim_record(channel, payload, envelope, claim_token, attempt)
         emit(self.config, "reserved", envelope, reservation_id=claim_token, attempt=attempt,
              **worker_attributes(self.processor_id))
         return claim
+
+    def _claim_record(self, channel, payload, envelope, claim_token, attempt):
+        return ClaimRecord(
+            channel=channel, payload=payload, envelope=envelope, redis_pool=self.redis_pool,
+            claimed_key=self.claimed_key, claims_key=self.claims_key,
+            executor_field=self.executor_field, claim_token=claim_token, attempt=attempt)
 
     def _existing_claim(self, payload):
         raw = self.redis_pool.call("HGET", self.claims_key, str(self.processor_id))
         if raw:
             metadata = json.loads(raw)
-            envelope = publication_barrier.strip(json.loads(payload))
+            envelope = self._envelope(payload)
             if metadata.get("task_id") == envelope.get("id"):
-                return ClaimRecord(
-                    channel=envelope["channel"], payload=payload, envelope=envelope,
-                    redis_pool=self.redis_pool, claimed_key=self.claimed_key,
-                    claims_key=self.claims_key, executor_field=self.executor_field,
-                    claim_token=metadata["claim_token"], attempt=int(metadata["attempt"]))
+                return self._claim_record(envelope["channel"], payload, envelope, metadata["claim_token"],
+                                          int(metadata["attempt"]))
         return self._record(payload)
 
     def _register(self, envelope, channel):
@@ -263,7 +328,7 @@ class Claim:
     def _claim_unreliable(self, channels):
         for source in self._ordered_sources(channels):
             payload = run_script(self.redis_pool, POP_READY, POP_READY_SHA,
-                                 [source], keyspace.PUBLICATION_PREFIX)
+                                 [source], keyspace.PUBLICATION_PREFIX, exact=True)
             if payload:
                 return self._record(payload, self.channel_names[source])
         time.sleep(TIMEOUT)
@@ -276,7 +341,7 @@ class Claim:
         if self.pending is not None:
             result = self._ack_and_reserve(keys, arguments)
         else:
-            result = run_script(self.redis_pool, RESERVE, RESERVE_SHA, keys, *arguments)
+            result = run_script(self.redis_pool, RESERVE, RESERVE_SHA, keys, *arguments, exact=True)
         if not result:
             return None
         payload, attempt = result
@@ -285,28 +350,12 @@ class Claim:
 
     def _ack_and_reserve(self, keys, arguments):
         record, on_result = self.pending
-        if not self.scripts_loaded:
-            self.redis_pool.call("SCRIPT", "LOAD", ACK)
-            self.redis_pool.call("SCRIPT", "LOAD", RESERVE)
-            self.scripts_loaded = True
-        ack_keys, ack_arguments = record.ack_arguments()
-        try:
-            with self.redis_pool.pipelined() as pipeline:
-                pipeline.call("EVALSHA", ACK_SHA, len(ack_keys), *ack_keys, *ack_arguments)
-                pipeline.call("EVALSHA", RESERVE_SHA, len(keys), *keys, *arguments)
-        except RedisCommandError as error:
-            if "NOSCRIPT" not in str(error):
-                raise
-            # Scripts were flushed: reload, then let the ack run alone. The reservation inside the failed
-            # pipeline may have succeeded, so re-adopt whatever sits in the claimed list.
-            self.scripts_loaded = False
-            self.check_claimed = True
-            self.flush()
-            return None
+        acknowledged, *reservation = run_script(  # without a job for it, Redis leaves the reservation out
+            self.redis_pool, ACK_AND_RESERVE, ACK_AND_RESERVE_SHA, keys,
+            *arguments, record.payload, record.claim_token, record.id, exact=True)
         self.pending = None
-        removed, result = pipeline.results
-        on_result(int(removed) == 1)
-        return result
+        on_result(int(acknowledged) == 1)
+        return reservation[0] if reservation else None
 
     def _refresh_paused(self):
         now = time.monotonic()

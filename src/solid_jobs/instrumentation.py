@@ -13,6 +13,8 @@ EVENTS = {
     "acknowledged": "job.acknowledged",
     "recovered": "job.recovered",
     "dead": "job.dead",
+    "quarantined": "job.quarantined",
+    "promotion_blocked": "job.promotion_blocked",
 }
 
 
@@ -23,6 +25,8 @@ class NullInstrumenter:
 
 def emit(config, event, envelope, **attributes):
     """Publish a lifecycle event to ``config.instrumenter``; never raises (except ExecutionHalt)."""
+    if type(config.instrumenter) is NullInstrumenter:  # nothing listens: skip building the payload
+        return True
     try:
         if isinstance(envelope, (str, bytes)):
             envelope = json.loads(envelope)

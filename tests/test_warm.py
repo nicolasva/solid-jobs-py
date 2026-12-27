@@ -1,13 +1,14 @@
 import json
 import os
 import socket
+import threading
 import time
 import unittest
 
 from solid_jobs import Conductor, IntegrityCheck, errors
 from solid_jobs.executor import Executor
 from solid_jobs.warm import WarmClient, WarmPool, protocol
-from tests.helpers import RedisTestCase
+from tests.helpers import RedisTestCase, wait_for
 from tests.support.warm_jobs import (ATTEMPTS, WARM_KEY, CrashOnce, HangOnce, NativeRecord, Probe, RaiseWarm,
                                      WarmRecord)
 
@@ -81,6 +82,7 @@ class WarmExecutionTest(WarmTestCase):
         NativeRecord.enqueue_many([[100 + i] for i in range(10)])
         conductor = self.start_conductor()
         self.assertTrue(self.wait_for(50), self.redis.call("SCARD", WARM_KEY))
+        wait_for(lambda: conductor.warm_pool_stats()["jobs"] >= 40)  # the pool counts a job just after its last line
         stats = conductor.warm_pool_stats()
         members = self.members()
         conductor.stop()
@@ -120,7 +122,8 @@ class WarmExecutionTest(WarmTestCase):
         WarmRecord.enqueue_many([[i] for i in range(30)])
         conductor = self.start_conductor(max_jobs_per_worker=5)
         self.assertTrue(self.wait_for(30))
-        self.assertGreaterEqual(conductor.warm_pool_stats()["restarts"], 5)
+        # The pool counts a restart just after the last job of a process, not before it.
+        wait_for(lambda: conductor.warm_pool_stats()["restarts"] >= 5)
 
     def test_crash_campaign_loses_no_job(self):
         ids = list(CrashOnce.enqueue_many([[i] for i in range(120)]))
@@ -149,6 +152,14 @@ class WarmExecutionTest(WarmTestCase):
             time.sleep(0.1)
         self.assertFalse(any(alive(pid) for pid in pids))
         self.assertFalse(os.path.exists(pool.socket_path or "/nonexistent"))
+
+    def test_stop_ends_the_thread_that_listens(self):
+        """Otherwise it can take the first connection of the next pool of this process, and close it."""
+        conductor = self.start_conductor(workers=1)
+        listening = [thread for thread in threading.enumerate() if thread.name == "solid-jobs-warm-accept"]
+        self.assertTrue(listening)
+        conductor.stop()
+        wait_for(lambda: not any(thread.is_alive() for thread in listening), timeout=5)
 
 
 class WarmSecurityTest(WarmTestCase):

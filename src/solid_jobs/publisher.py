@@ -1,21 +1,59 @@
+import json
 import secrets
 import uuid
-from collections import namedtuple
 
 from . import keyspace, lab, publication_barrier, settings
-from .errors import InvalidArgumentError, InvalidJobError, RedisError
+from .backends.redis import Redis
+from .errors import InvalidArgumentError, InvalidJobError, RedisError, RedisProtocolError
 from .instrumentation import emit
 from .utilities import class_path, dump_json, realtime_milliseconds, stringify_keys
 
 DEFAULT_CHUNK_SIZE = 1_000
 PLANNED_CHUNK_SIZE = 100
-Publication = namedtuple("Publication", "task envelope redis_pool")
+# The scripts of Redis read 1000 levels, of which the job and its list of arguments are two. A deeper job would be lost
+# when a worker takes it.
+MAX_NESTING = 998
+
+
+class Publication:
+    """The context of the publish interceptors."""
+
+    def __init__(self, config, envelope):
+        self._config = config
+        self.task = envelope["task"]
+        self.envelope = envelope
+
+    @property
+    def redis_pool(self):
+        """Opened when it is read: with SolidEngine alone, there may be no Redis."""
+        return self._config.redis_pool
 
 
 def _chunks(items, size):
     items = list(items)
     for start in range(0, len(items), size):
         yield start, items[start:start + size]
+
+
+def _group_by(items, key_of):
+    groups = {}
+    for item in items:
+        groups.setdefault(key_of(item), []).append(item)
+    return groups
+
+
+def _is_count(reply, least=0):
+    return isinstance(reply, int) and not isinstance(reply, bool) and reply >= least
+
+
+def _confirm_replies(replies, expected):
+    """A publication is only acknowledged by replies that fit its commands. Any other one would belong to another
+    request, and says nothing about this one. The replies are not quoted: they may be the data of someone else."""
+    if isinstance(replies, list) and len(replies) == len(expected) and all(
+            reply == "OK" if fits == "OK" else _is_count(reply, fits) for reply, fits in zip(replies, expected)):
+        return
+    raise RedisProtocolError("Redis did not confirm the publication: its replies do not fit the commands",
+                             outcome_unknown=True)
 
 
 class Publisher:
@@ -29,7 +67,7 @@ class Publisher:
             return None
         self._validate_arguments(normalized["arguments"])
         barriers = self.persist([normalized])
-        self._emit_persisted([normalized], barriers)
+        self.emit_persisted([normalized], barriers)
         return normalized["id"]
 
     def publish_many(self, envelope):
@@ -73,7 +111,7 @@ class Publisher:
                 else:
                     ids.append(None)
             barriers = self.persist(envelopes)
-            self._emit_persisted(envelopes, barriers)
+            self.emit_persisted(envelopes, barriers)
         return ids
 
     def persist(self, envelopes):
@@ -89,21 +127,81 @@ class Publisher:
                 lab.execute(envelope)
             return []
 
+        if not self.config.routed():
+            return self.persist_redis(envelopes)
+
+        barriers = []
+        for name, group in _group_by(envelopes, lambda e: self.config.backend_name_for(e["channel"])).items():
+            adapter = self.config.backend_adapter(name)
+            if isinstance(adapter, Redis) and adapter.config is self.config:
+                barriers.extend(self.persist_redis(group))
+            else:
+                queued_ms = realtime_milliseconds()
+                for envelope in group:
+                    envelope["queued_ms"] = queued_ms
+                adapter.enqueue_many(group)
+        return barriers
+
+    def persist_redis(self, envelopes):
+        if not envelopes:
+            return []
         planned = [e for e in envelopes if e.get("run_at") is not None]
         ready = [e for e in envelopes if e.get("run_at") is None]
-        barriers = []
+        expected = []  # "OK", or the least number that the reply must have
         with self.config.redis_pool.pipelined() as pipeline:
             for envelope in planned:
                 score = envelope.pop("run_at")
                 pipeline.call("ZADD", keyspace.PLANNED, score, dump_json(envelope))
-            barriers = self._persist_ready(pipeline, ready)
+                expected.append(0)
+            barriers = self._persist_ready(pipeline, ready, expected)
+        _confirm_replies(pipeline.results, expected)
         return barriers
 
-    def _emit_persisted(self, envelopes, barriers):
+    def promotion_candidate(self, raw):
+        """Returns ``(envelope, None)`` for a member of PLANNED or RETRIES that can be promoted, or ``(None, reason)``
+        with a fixed reason code. Parser messages are not returned because they can quote the job."""
+        text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+        try:
+            original = json.loads(text)
+        except (ValueError, RecursionError):
+            return None, "invalid_json"
+        if not isinstance(original, dict):
+            return None, "not_an_object"
+        if not (isinstance(original.get("task"), str) and original["task"]):
+            return None, "invalid_task"
+        if not isinstance(original.get("arguments"), list):
+            return None, "invalid_arguments"
+        if isinstance(raw, bytes):  # it is not valid UTF-8
+            return None, "unencodable"
+        try:
+            dump_json(original)
+        except InvalidArgumentError:
+            return None, "unencodable"
+        try:
+            return self.promotion_envelope(original), None
+        except InvalidJobError:
+            return None, "invalid_envelope"
+
+    def promotion_envelope(self, envelope):
+        """The envelope of a stored due job, normalized like a new publication but without publish interceptors: they ran
+        when the job was first published."""
+        normalized = self._normalize(envelope)
+        normalized.pop("run_at", None)
+        self._validate_arguments(normalized["arguments"])
+        return normalized
+
+    def republish(self, envelope):
+        """Publishes a stored job through the current routing, without publish interceptors (``HeldTask.requeue``)."""
+        normalized = self.promotion_envelope(envelope)
+        barriers = self.persist([normalized])
+        self.emit_persisted([normalized], barriers)
+        return normalized["id"]
+
+    def emit_persisted(self, envelopes, barriers):
         for envelope in envelopes:
             emit(self.config, "enqueued", envelope)
             emit(self.config, "journaled", envelope)
-        self._release_publications(barriers)
+        self.release_publications(barriers)
 
     def _normalize(self, envelope):
         if not isinstance(envelope, dict):
@@ -124,16 +222,13 @@ class Publisher:
         return item
 
     def _intercept(self, envelope):
-        context = Publication(envelope["task"], envelope, self.config.redis_pool)
-        return self.config.publish_interceptors.call(context, lambda: envelope)
+        return self.config.publish_interceptors.call(Publication(self.config, envelope), lambda: envelope)
 
-    def _persist_ready(self, pipeline, envelopes):
+    def _persist_ready(self, pipeline, envelopes, expected):
         barriers = []
-        by_channel = {}
-        for envelope in envelopes:
-            by_channel.setdefault(envelope["channel"], []).append(envelope)
-        for channel, group in by_channel.items():
+        for channel, group in _group_by(envelopes, lambda e: e["channel"]).items():
             pipeline.call("SADD", keyspace.CHANNELS, channel)
+            expected.append(0)
             queued_ms = realtime_milliseconds()
             encoded = []
             for envelope in group:
@@ -142,11 +237,16 @@ class Publisher:
                 encoded.append(dump_json(envelope))
                 barrier = publication_barrier.prepare(publication=envelope[publication_barrier.FIELD])
                 publication_barrier.mark(pipeline, barrier)
+                expected.append("OK")
                 barriers.append(barrier)
             pipeline.call("LPUSH", keyspace.channel(channel), *encoded)
+            expected.append(len(encoded))
         return barriers
 
-    def _release_publications(self, barriers):
+    def release_publications(self, barriers):
+        """The jobs are published by then: an error would make the caller publish them again."""
+        if not barriers:
+            return
         try:
             publication_barrier.release(self.config.redis_pool, barriers)
         except RedisError as error:
@@ -166,12 +266,14 @@ class Publisher:
         if policy == "warn":
             self.config.logger.warning(message)
 
-    def _invalid_json_value(self, value):
+    def _invalid_json_value(self, value, depth=0):
         if value is None or isinstance(value, (bool, str, int, float)):
             return _VALID
+        if depth > MAX_NESTING:
+            raise InvalidArgumentError("Task arguments are nested too deeply")
         if isinstance(value, (list, tuple)):
             for nested in value:
-                invalid = self._invalid_json_value(nested)
+                invalid = self._invalid_json_value(nested, depth + 1)
                 if invalid is not _VALID:
                     return invalid
             return _VALID
@@ -179,7 +281,7 @@ class Publisher:
             for key, nested in value.items():
                 if not isinstance(key, str):
                     return key
-                invalid = self._invalid_json_value(nested)
+                invalid = self._invalid_json_value(nested, depth + 1)
                 if invalid is not _VALID:
                     return invalid
             return _VALID

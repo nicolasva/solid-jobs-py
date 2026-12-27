@@ -5,6 +5,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 
 from . import keyspace, settings
+from .utilities import load_object, pairs, scan
 
 ACTIVE_COLLECTIONS = {keyspace.PLANNED: "PLANNED", keyspace.RETRIES: "RETRYING",
                       keyspace.DISCARDED: "DISCARDED"}
@@ -19,10 +20,11 @@ class Report:
     duplicates: list = field(default_factory=list)
     malformed_payloads: list = field(default_factory=list)
     states: dict = field(default_factory=dict)
+    quarantined: list = field(default_factory=list)
 
     def ok(self):
         return not (self.lost or self.orphaned or self.invalid_reservations or self.dangling_indexes
-                    or self.duplicates or self.malformed_payloads)
+                    or self.duplicates or self.malformed_payloads or self.quarantined)
 
 
 class IntegrityCheck:
@@ -36,6 +38,7 @@ class IntegrityCheck:
         self.states = defaultdict(list)
         self.malformed = []
         self.invalid = []
+        self.quarantined = []
 
     @classmethod
     def call(cls, **kwargs):
@@ -44,6 +47,7 @@ class IntegrityCheck:
     def run(self):
         self._read_channels()
         self._read_timed_collections()
+        self._read_quarantine()
         claimed = self._read_claimed()
         self._validate_claim_metadata(claimed)
         for job_id in self.acked:
@@ -53,10 +57,10 @@ class IntegrityCheck:
             lost=sorted(self.expected - observed), orphaned=sorted(observed - self.expected),
             invalid_reservations=self.invalid, dangling_indexes=self._dangling_attempts(),
             duplicates=[{"job_id": j, "locations": l} for j, l in self.states.items() if len(l) > 1],
-            malformed_payloads=self.malformed, states=dict(self.states))
+            malformed_payloads=self.malformed, states=dict(self.states), quarantined=self.quarantined)
 
     def _read_channels(self):
-        for key in self._scan(f"{keyspace.PREFIX}:channel:*"):
+        for key in scan(self.redis, f"{keyspace.PREFIX}:channel:*"):
             for index, raw in enumerate(self.redis.call("LRANGE", key, 0, -1) or []):
                 self._add_payload(raw, "READY", f"{key}[{index}]")
 
@@ -65,9 +69,20 @@ class IntegrityCheck:
             for index, raw in enumerate(self.redis.call("ZRANGE", key, 0, -1) or []):
                 self._add_payload(raw, state, f"{key}[{index}]")
 
+    def _read_quarantine(self):
+        """Quarantined members are reported, and their job IDs count as present."""
+        metadata = self._hash(keyspace.QUARANTINE_META)
+        for id in sorted(self.redis.call("HKEYS", keyspace.QUARANTINE_RAW) or []):
+            details = load_object(metadata.get(id))
+            job_id = details.get("job_id")
+            self.quarantined.append({"quarantine_id": id, "job_id": job_id, "reason": details.get("reason"),
+                                     "source": details.get("source")})
+            if job_id is not None:
+                self._add_state(job_id, "QUARANTINED", f"{keyspace.QUARANTINE_RAW}[{id}]")
+
     def _read_claimed(self):
         claimed = {}
-        for key in self._scan(f"{keyspace.PREFIX}:node:*:claimed:*"):
+        for key in scan(self.redis, f"{keyspace.PREFIX}:node:*:claimed:*"):
             records = []
             for index, raw in enumerate(self.redis.call("LRANGE", key, 0, -1) or []):
                 payload = self._parse_payload(raw, f"{key}[{index}]")
@@ -107,7 +122,7 @@ class IntegrityCheck:
 
     def _claim_metadata(self):
         entries = {}
-        for key in self._scan(f"{keyspace.PREFIX}:node:*:claims"):
+        for key in scan(self.redis, f"{keyspace.PREFIX}:node:*:claims"):
             identity = key[len(f"{keyspace.PREFIX}:node:"):-len(":claims")]
             for name, raw in self._hash(key).items():
                 attributes = self._parse_json(raw, f"{key}[{name}]")
@@ -148,16 +163,7 @@ class IntegrityCheck:
         self.states[str(job_id)].append({"state": state, "location": location})
 
     def _hash(self, key):
-        flat = self.redis.call("HGETALL", key) or []
-        return dict(zip(flat[0::2], flat[1::2]))
-
-    def _scan(self, pattern):
-        cursor, keys = "0", []
-        while True:
-            cursor, batch = self.redis.call("SCAN", cursor, "MATCH", pattern, "COUNT", 100)
-            keys.extend(batch)
-            if cursor == "0":
-                return keys
+        return dict(pairs(self.redis.call("HGETALL", key)))
 
     @staticmethod
     def _issue(key, reason, **details):
