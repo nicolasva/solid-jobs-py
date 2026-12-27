@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2
+
+Le code est celui de la 0.3.1. Vérifiée avec Python 3.14 et 3.15, Ruby 3.2 à 4.0, et SolidEngine 1.2.1 et 1.3.0.
+
 ## 0.3.1
 
 ### Changé
