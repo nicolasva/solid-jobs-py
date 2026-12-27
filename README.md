@@ -462,6 +462,9 @@ REDIS_URL=redis://127.0.0.1:6390/15 PYTHONPATH=src python3 -m unittest discover 
 Les tests utilisent `FLUSHDB` sur la base indiquée : n'utilisez pas une base de production. Sans `SOLID_ENGINE_BIN` (le chemin de
 `solid-engine-server`), les tests qui ont besoin d'un vrai serveur SolidEngine sont sautés.
 
+GitHub lance toute la suite à chaque changement, sous Linux et macOS, avec Python 3.14 et 3.15, Ruby 3.2 à 4.0 et SolidEngine 1.3.0,
+puis les tests SolidEngine avec sa version 1.2.1. Un test sauté y compte comme un échec.
+
 ## Warm IPC Pool (modes d'exécution)
 
 Pour les jobs qui utilisent des bibliothèques incompatibles avec les sous-interpréteurs, un pool de processus Python persistants (« chauds ») exécute les jobs. Les modules sont importés une seule fois par processus.

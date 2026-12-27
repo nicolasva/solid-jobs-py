@@ -7,6 +7,7 @@ import unittest
 import uuid
 
 from solid_jobs.backends import SolidEngine, SolidEngineError
+from tests.support.solid_engine import wait_until_it_listens
 
 BIN = os.environ.get("SOLID_ENGINE_BIN")
 
@@ -18,12 +19,9 @@ class SolidEngineBackendTest(unittest.TestCase):
         self.sock = os.path.join(self.dir.name, "engine.sock")
         cfg = os.path.join(self.dir.name, "engine.toml")
         with open(cfg, "w") as f:
-            f.write(f'[server]\nunix_socket = "{self.sock}"\n')
+            f.write(f'[server]\nunix_socket = "{self.sock}"\ntcp_addr = "127.0.0.1:0"\n')
         self.proc = subprocess.Popen([BIN, "--config", cfg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(50):
-            if os.path.exists(self.sock):
-                break
-            time.sleep(0.1)
+        wait_until_it_listens(self.sock, self.proc)
         self.backend = SolidEngine(f"unix://{self.sock}")
 
     def tearDown(self):

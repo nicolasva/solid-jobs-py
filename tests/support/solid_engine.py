@@ -2,6 +2,7 @@
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import tempfile
 import time
@@ -9,6 +10,19 @@ import unittest
 
 BIN = os.environ.get("SOLID_ENGINE_BIN")
 needs_engine = unittest.skipUnless(BIN and os.access(BIN, os.X_OK), "SOLID_ENGINE_BIN not set")
+
+
+def wait_until_it_listens(path, process):
+    """The file of the socket exists a moment before the server listens."""
+    limit = time.monotonic() + 30
+    while True:
+        with socket.socket(socket.AF_UNIX) as client:
+            if client.connect_ex(path) == 0:
+                return
+        if process.poll() is not None or time.monotonic() > limit:
+            process.kill()
+            raise RuntimeError("solid-engine-server did not start")
+        time.sleep(0.02)
 
 
 class SolidEngineServer:
@@ -39,11 +53,7 @@ class SolidEngineServer:
             os.unlink(self.socket)
         self.process = subprocess.Popen([BIN, "--config", self.config], stdin=subprocess.DEVNULL,
                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(100):
-            if os.path.exists(self.socket):
-                return
-            time.sleep(0.05)
-        raise RuntimeError("solid-engine-server did not start")
+        wait_until_it_listens(self.socket, self.process)
 
     def end(self, number=signal.SIGTERM):
         if self.process.poll() is None:

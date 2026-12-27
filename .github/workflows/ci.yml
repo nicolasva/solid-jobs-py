@@ -21,17 +21,49 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        python: ["3.14"]
-        ruby: ["3.3", "3.4"]
+        ruby: ["3.2", "3.3", "3.4", "4.0"]
+        include: # each Ruby with one Python
+          - { ruby: "3.2", python: "3.14" }
+          - { ruby: "3.3", python: "3.15" }
+          - { ruby: "3.4", python: "3.14" }
+          - { ruby: "4.0", python: "3.15" }
     env:
       REDIS_URL: redis://127.0.0.1:6390/15
+      SOLID_ENGINE_BIN: ${{ github.workspace }}/tmp/solid-engine/1.3.0
       PYTHONPATH: src
     steps:
       - uses: actions/checkout@v4
 
+      - name: Look for SolidEngine in the cache
+        id: solid-engine
+        uses: actions/cache@v6
+        with:
+          path: tmp/solid-engine
+          key: solid-engine-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/workflows/ci.yml') }}
+
+      # Commits, because a tag can be moved. SolidEngine is tested with Rust 1.97.1.
+      - name: Compile SolidEngine
+        if: steps.solid-engine.outputs.cache-hit != 'true'
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal --no-self-update
+          git clone -q https://github.com/nicolasva/solid-engine tmp/source
+          mkdir -p tmp/solid-engine
+          cd tmp/source
+          while read -r version commit; do
+            git checkout -q "$commit"
+            cargo +1.97.1 build --release --locked --package solid-engine-server
+            cp target/release/solid-engine-server "../solid-engine/$version"
+          done <<END
+          1.2.1 3d77b21176694a256ecc7979cdfb0cd188091e22
+          1.3.0 e59ad0cc3df50e28a241a499fabcb7be78f3fb1d
+          END
+
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+
+      - name: Install msgpack
+        run: python -m pip install msgpack
 
       - uses: ruby/setup-ruby@v1
         with:
@@ -52,7 +84,19 @@ jobs:
           for _ in $(seq 1 30); do redis-cli -p 6390 ping && break; sleep 0.5; done
 
       - name: Run tests
-        run: bundle exec python -m unittest discover -s tests -t . -v
+        shell: bash # with pipefail
+        run: bundle exec python -m unittest discover -s tests -t . -v 2>&1 | tee tests.log
+
+      - name: Run the SolidEngine tests with its version 1.2.1
+        shell: bash
+        run: |
+          export SOLID_ENGINE_BIN="$PWD/tmp/solid-engine/1.2.1"
+          bundle exec python -m unittest -v tests.test_engine_server tests.test_solid_engine_backend 2>&1 | tee engine.log
+
+      - name: No test was skipped
+        run: | # the last line would be "OK (skipped=…)"
+          grep -x OK tests.log
+          grep -x OK engine.log
 
   build:
     name: Build package
