@@ -124,8 +124,12 @@ Le même serveur lance alors `concurrency` workers pour Redis et `concurrency` w
 clés du fichier sont `backend` et `engine_url`.
 
 Options d'un backend SolidEngine : `url`, `lease_ms` (30 000 ms : durée pendant laquelle un job est réservé ; elle est prolongée tant
-que le job tourne), `timeout` (5 **secondes** par requête), `channel_ids` (`{"bulk": 12}`). Un backend Redis peut aussi avoir sa
-propre `url` : il sert à publier vers un autre Redis, dont les jobs ont besoin de leur propre serveur.
+que le job tourne), `timeout` (5 **secondes** par requête), `channel_ids` (`{"bulk": 12}`).
+
+Un backend Redis peut aussi avoir sa propre `url`, pour publier vers un autre Redis. Un serveur ne lit que le sien, celui de
+`redis_url` : l'autre Redis a besoin de ses propres serveurs. Si l'un de ses `channels` est dans un autre Redis, le serveur ne démarre pas
+et dit pourquoi (`ConfigurationError`), au lieu de laisser ces jobs attendre pour toujours. S'il n'arrive pas à comparer les deux
+adresses, il l'écrit dans les logs et démarre.
 
 | | Redis | SolidEngine |
 |---|---|---|

@@ -14,6 +14,8 @@ Mettez à jour la gemme en même temps : `gem install solid-redis` (2.0 ou plus)
   `config.channel_backends`, les mêmes clés dans le fichier de configuration, et les options `--backend` et `--engine-url`. Avec
   SolidEngine seul, ni Redis ni Ruby ne sont nécessaires. Voir « Redis ou SolidEngine » dans le README. Client SolidEngine natif
   (`backends.SolidEngine`).
+- Un backend Redis peut avoir sa propre `url`, pour publier vers un autre Redis. Un serveur dont l'un des channels est dans un autre
+  Redis que le sien ne démarre pas et dit pourquoi : il ne lirait jamais ces jobs.
 - `HeldTasks` : les jobs arrivés à échéance dont la file est partie vers un autre backend. `QuarantinedTasks` : les membres illisibles
   mis de côté par le scheduler. `Counters.held()` et `quarantined()`, `report.quarantined` dans `IntegrityCheck`, événements
   `job.promotion_blocked` et `job.quarantined`.

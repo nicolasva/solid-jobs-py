@@ -45,6 +45,12 @@ def _redis_server(url):
     return parts.scheme, parts.hostname, parts.port or 6379, parts.path.strip("/") or "0"
 
 
+def redis_address(url):
+    """A Redis URL that can be shown: without its user and password."""
+    parts = urlsplit(url)
+    return parts._replace(netloc=parts.netloc.rpartition("@")[2]).geturl()
+
+
 class Blueprint:
     """Runtime configuration. Redis is reached through the Ruby solid-redis sidecar."""
 
@@ -184,22 +190,32 @@ class Blueprint:
         name = self.backend_name_for(channel)
         if not self.is_redis_backend(name):
             return False
-        return not self._backends.get(name, {}).get("url") or self._same_redis_keyspace(name)
+        return not self._backends.get(name, {}).get("url") or self._compare_redis_keyspace(name) == "same"
 
-    def _same_redis_keyspace(self, name):
+    def channels_of_another_redis(self):
+        """The served channels whose jobs are in another Redis than the one of ``redis_url``, the only one that the workers
+        read: ``[(channel, backend, address)]``. A Redis that could not be compared is left out: a warning has said so."""
+        elsewhere = []
+        for channel, _ in self.redis_channel_entries:
+            name = self.backend_name_for(channel)
+            if self._backends.get(name, {}).get("url") and self._compare_redis_keyspace(name) == "other":
+                elsewhere.append((channel, name, redis_address(self.backend_adapter(name).config.redis_url)))
+        return elsewhere
+
+    def _compare_redis_keyspace(self, name):
         """The URLs are compared first. A URL written differently for the same keyspace (localhost instead of 127.0.0.1)
         is recognised by a short-lived probe key, written through the primary connection and read through the one of the
-        backend. If the probe cannot run (for example an ACL that refuses its key), the keyspace counts as another one:
-        only the jobs of this backend are held."""
+        backend. The answer is "same", "other" or, if the probe cannot run (for example an ACL that refuses its key),
+        "unknown": only the jobs of this backend are held then."""
         target = self.backend_adapter(name).config
         if _redis_server(target.redis_url) == _redis_server(self.redis_url):
-            return True
-        same, until = self._keyspace_probes.get(name, (False, 0.0))
+            return "same"
+        answer, until = self._keyspace_probes.get(name, ("unknown", 0.0))
         if time.monotonic() < until:
-            return same
-        same = self._probe_keyspace(name, target)
-        self._keyspace_probes[name] = same, time.monotonic() + KEYSPACE_PROBE_TTL
-        return same
+            return answer
+        answer = self._probe_keyspace(name, target)
+        self._keyspace_probes[name] = answer, time.monotonic() + KEYSPACE_PROBE_TTL
+        return answer
 
     def _probe_keyspace(self, name, target):
         token = secrets.token_hex(16)
@@ -210,7 +226,7 @@ class Blueprint:
         except RedisCommandError as error:
             return self._unknown_keyspace(name, error)
         try:
-            return target.redis_pool.call("GET", key) == token
+            return "same" if target.redis_pool.call("GET", key) == token else "other"
         except RedisError as error:
             return self._unknown_keyspace(name, error)
         finally:
@@ -222,9 +238,10 @@ class Blueprint:
     def _unknown_keyspace(self, name, error):
         self.logger.warning(
             "SolidJobs could not compare the keyspace of Redis backend %s with the primary one through a %s* key "
-            "(%s: %s); the due jobs of this backend are held, and the comparison is repeated after %d s",
+            "(%s: %s); the due jobs of this backend are held, and the comparison is repeated after %d s. If this backend is "
+            "another Redis, this server does not run its jobs",
             name, keyspace.PROBE_PREFIX, type(error).__name__, error, KEYSPACE_PROBE_TTL)
-        return False
+        return "unknown"
 
     @property
     def redis_pool(self):

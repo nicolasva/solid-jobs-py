@@ -66,8 +66,8 @@ class Publisher:
         if not normalized:
             return None
         self._validate_arguments(normalized["arguments"])
-        barriers = self.persist([normalized])
-        self.emit_persisted([normalized], barriers)
+        stored = self.persist([normalized])
+        self.emit_persisted([normalized], stored)
         return normalized["id"]
 
     def publish_many(self, envelope):
@@ -110,11 +110,13 @@ class Publisher:
                     ids.append(intercepted["id"])
                 else:
                     ids.append(None)
-            barriers = self.persist(envelopes)
-            self.emit_persisted(envelopes, barriers)
+            stored = self.persist(envelopes)
+            self.emit_persisted(envelopes, stored)
         return ids
 
     def persist(self, envelopes):
+        """Stores the jobs. Returns the barriers that keep them from starting before their events are out, as
+        ``(configuration, barriers)`` for each Redis."""
         if not envelopes:
             return []
         current = lab.mode()
@@ -128,27 +130,27 @@ class Publisher:
             return []
 
         if not self.config.routed():
-            return self.persist_redis(envelopes)
+            return [(self.config, self.persist_redis(envelopes))]
 
-        barriers = []
+        stored = []
         for name, group in _group_by(envelopes, lambda e: self.config.backend_name_for(e["channel"])).items():
             adapter = self.config.backend_adapter(name)
-            if isinstance(adapter, Redis) and adapter.config is self.config:
-                barriers.extend(self.persist_redis(group))
+            if isinstance(adapter, Redis):
+                stored.append((adapter.config, self.persist_redis(group, adapter.config)))
             else:
                 queued_ms = realtime_milliseconds()
                 for envelope in group:
                     envelope["queued_ms"] = queued_ms
                 adapter.enqueue_many(group)
-        return barriers
+        return stored
 
-    def persist_redis(self, envelopes):
+    def persist_redis(self, envelopes, config=None):
         if not envelopes:
             return []
         planned = [e for e in envelopes if e.get("run_at") is not None]
         ready = [e for e in envelopes if e.get("run_at") is None]
         expected = []  # "OK", or the least number that the reply must have
-        with self.config.redis_pool.pipelined() as pipeline:
+        with (config or self.config).redis_pool.pipelined() as pipeline:
             for envelope in planned:
                 score = envelope.pop("run_at")
                 pipeline.call("ZADD", keyspace.PLANNED, score, dump_json(envelope))
@@ -193,15 +195,15 @@ class Publisher:
     def republish(self, envelope):
         """Publishes a stored job through the current routing, without publish interceptors (``HeldTask.requeue``)."""
         normalized = self.promotion_envelope(envelope)
-        barriers = self.persist([normalized])
-        self.emit_persisted([normalized], barriers)
+        stored = self.persist([normalized])
+        self.emit_persisted([normalized], stored)
         return normalized["id"]
 
-    def emit_persisted(self, envelopes, barriers):
+    def emit_persisted(self, envelopes, stored):
         for envelope in envelopes:
             emit(self.config, "enqueued", envelope)
             emit(self.config, "journaled", envelope)
-        self.release_publications(barriers)
+        self.release_publications(stored)
 
     def _normalize(self, envelope):
         if not isinstance(envelope, dict):
@@ -243,16 +245,17 @@ class Publisher:
             expected.append(len(encoded))
         return barriers
 
-    def release_publications(self, barriers):
+    def release_publications(self, stored):
         """The jobs are published by then: an error would make the caller publish them again."""
-        if not barriers:
-            return
-        try:
-            publication_barrier.release(self.config.redis_pool, barriers)
-        except RedisError as error:
-            self.config.logger.warning(
-                "SolidJobs publication barrier release failed; waiting for expiry: %s: %s",
-                type(error).__name__, error)
+        for config, barriers in stored:
+            if not barriers:
+                continue
+            try:
+                publication_barrier.release(config.redis_pool, barriers)
+            except RedisError as error:
+                self.config.logger.warning(
+                    "SolidJobs publication barrier release failed; waiting for expiry: %s: %s",
+                    type(error).__name__, error)
 
     def _validate_arguments(self, arguments):
         invalid = self._invalid_json_value(arguments)

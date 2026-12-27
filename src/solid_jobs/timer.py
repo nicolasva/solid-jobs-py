@@ -208,7 +208,7 @@ class Timer:
         return "promoted"
 
     def _confirm(self, promotion):
-        self.publisher.emit_persisted([promotion.envelope], [promotion.barrier])
+        self.publisher.emit_persisted([promotion.envelope], [(self.config, [promotion.barrier])])
 
     def _settle_unconfirmed(self):
         """Settles the calls whose outcome was unknown at the previous tick.

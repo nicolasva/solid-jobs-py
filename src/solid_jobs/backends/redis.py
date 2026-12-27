@@ -28,7 +28,7 @@ class Redis(Base):
         from ..publisher import Publisher
 
         publisher = Publisher(self.config)
-        publisher.release_publications(publisher.persist_redis(envelopes))
+        publisher.release_publications([(self.config, publisher.persist_redis(envelopes))])
         return []
 
     def claim(self, channel="default"):

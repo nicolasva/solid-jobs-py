@@ -6,8 +6,8 @@ import time
 from concurrent import interpreters
 
 from . import gateway, keyspace, settings, worker
-from .blueprint import Blueprint
-from .errors import Error, RedisError
+from .blueprint import Blueprint, redis_address
+from .errors import ConfigurationError, Error, RedisError
 from .heartbeat import INTERVAL, Heartbeat
 from .recovery import call as recover
 from .timer import Timer
@@ -80,6 +80,7 @@ class Conductor:
         config = self.config
         paths = [path for path in sys.path if path]
         try:
+            self._refuse_channels_of_another_redis()
             self._start_warm_pool(paths)
             snapshot = config.snapshot()
             self._messages = interpreters.create_queue()
@@ -100,6 +101,17 @@ class Conductor:
         self._started = True
         config.fire("startup", self)
         return self
+
+    def _refuse_channels_of_another_redis(self):
+        """The workers only read the Redis of ``redis_url``. In another one, the jobs of their channels would wait for ever."""
+        elsewhere = self.config.channels_of_another_redis()
+        if elsewhere:
+            places = ", ".join(f"{channel} (backend {name}, {url})" for channel, name, url in elsewhere)
+            raise ConfigurationError(
+                f"This server only reads {redis_address(self.config.redis_url)} (redis_url). The jobs of some of its channels "
+                f"are in another Redis, where they would wait for ever: {places}. Give redis_url and the backend the same "
+                "address, or remove the url of the backend, or take these channels out of channels and start a server for "
+                "that Redis")
 
     def quiet(self):
         if self._started:
