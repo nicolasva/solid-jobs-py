@@ -127,6 +127,26 @@ class StopTest(IsolatedTestCase):
         self.assertEqual(self.redis.call("ZCARD", keyspace.DISCARDED), 0, output)
         self.assertEqual((self.node_keys(), self.redis.call("GET", keyspace.PROCESSED)), ([], "1"))
 
+    def test_a_second_signal_does_not_cut_the_job_in_progress(self):
+        warm = ("--warm-workers", "1", "--warm-require", "tests.support.jobs")
+        for task, options, numbers in (
+            (MarkedTask, (), (signal.SIGINT, signal.SIGTERM)),  # foreman, for one Ctrl-C
+            (WarmMarked, warm, (signal.SIGTERM, signal.SIGINT)),
+        ):
+            with self.subTest(task.__name__):
+                self.boot()
+                open(self.file, "w").close()
+                task.enqueue(self.file, "last", "wait", 2)
+                process = self.command("-t", "10", *options)
+                wait_for(self.marks)
+                for number in numbers:
+                    os.killpg(process.pid, number)
+                    time.sleep(0.3)
+                output = process.communicate(timeout=30)[0].decode()
+                self.assertEqual(process.returncode, 0, output)
+                self.assertEqual(self.node_keys(), [], "the job would run again")
+                self.assertEqual(self.redis.call("GET", keyspace.PROCESSED), "1", output)
+
     def test_the_command_obeys_the_signals_that_are_sent_to_its_node(self):
         self.boot()
         process = self.command()

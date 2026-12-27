@@ -112,16 +112,17 @@ def main(argv=None):
         config.logger.info("solid-jobs %s started: channels %s", VERSION, channels)
         _wait_for_shutdown(server, wake, state)
     finally:
+        _stop(server)
+        # Not earlier: a second signal would end the process at once and cut the jobs.
         for name, old in previous.items():
             signal.signal(getattr(signal, name), old)
-        _stop(server)
     return 0
 
 
 def _stop(server):
     try:
         server.stop()
-    except BaseException:  # also a second Ctrl-C, which does not wait for the jobs
+    except BaseException:
         _end_now(server)
     if server.abandoned:
         _end_now(server)

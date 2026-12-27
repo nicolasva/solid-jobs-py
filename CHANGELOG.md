@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.1
+
+### Changé
+
+- Un second Ctrl-C ne quitte plus aussitôt : la commande attend la fin des jobs, au plus `--timeout` et 5 secondes. Pour attendre moins
+  longtemps, réduisez `--timeout`.
+
+### Corrigé
+
+- **Un second signal pendant l'arrêt ne coupe plus les jobs en cours.** `foreman`, par exemple, en envoie deux pour un seul Ctrl-C : le serveur
+  mourait aussitôt, et ses jobs attendaient d'être repris par un autre.
+
 ## 0.3.0
 
 Mettez à jour la gemme en même temps : `gem install solid-redis` (2.0 ou plus). Lisez aussi les trois premiers points de « Changé ».

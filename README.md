@@ -251,8 +251,11 @@ en dernier : sans lui, un autre serveur reprendrait des jobs qui tournent encore
 
 `ExecutionHalt` arrive dans le code du job. Un `except Exception` trop large l'avale, et le job continue ; un appel natif bloquant la
 retarde. Python ne sait pas arrêter un sous-interpréteur de force : si un worker ne se termine pas, la commande le signale et quitte avec le
-statut 1, et un autre serveur reprendra son job. Un second Ctrl-C quitte aussitôt. Dans votre propre programme, `server.stop()` renvoie
-l'état de chaque worker (`stopped`, `crashed` ou `abandoned`), et `server.abandoned` liste ce qui n'a pas pu être arrêté.
+statut 1, et un autre serveur reprendra son job. Dans votre propre programme, `server.stop()` renvoie l'état de chaque worker (`stopped`,
+`crashed` ou `abandoned`), et `server.abandoned` liste ce qui n'a pas pu être arrêté.
+
+Pendant l'arrêt, un autre signal est ignoré : `foreman`, par exemple, en envoie deux pour un seul Ctrl-C. Pour attendre moins longtemps,
+réduisez `--timeout`.
 
 Le sidecar et les processus chauds ignorent les signaux d'arrêt et se terminent avec le serveur : systemd, Heroku et Ctrl-C envoient le
 signal à tous les processus à la fois, et les derniers jobs n'auraient plus pu être confirmés.
