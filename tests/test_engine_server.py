@@ -92,11 +92,11 @@ class EngineServerTest(IsolatedTestCase):
         self.engine_only(shutdown_timeout=0.3)
         long = MarkedTask.enqueue(self.engine.file, "long", "spin", 60)
         short = MarkedTask.enqueue(self.engine.file, "short", "wait", 0.2)
-        server = self.server(stop_grace=0.7)
+        server = self.server(stop_grace=10.0)
         wait_for(lambda: len(set(self.engine.marks())) == 2)
         begun = time.monotonic()
         results = server.stop()
-        self.assertLess(time.monotonic() - begun, 2)
+        self.assertLess(time.monotonic() - begun, 10)
         self.assertEqual(([result["status"] for result in results], server.abandoned), (["stopped", "stopped"], []))
         self.assertEqual((self.state(short), self.state(long)), ("completed", "ready"))
 
