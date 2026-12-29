@@ -3,10 +3,13 @@ import math
 import random
 import time
 
-from . import keyspace
+from . import keyspace, publication_barrier
 from .errors import ExecutionHalt
 from .instrumentation import emit
 from .utilities import constantize, dump_json, readable_text, realtime_milliseconds
+
+# What FailurePolicy writes into the job.
+OUTCOME = ("channel", "exception_message", "exception_type", "first_failed_ms", "last_failed_ms", "failure_count")
 
 
 def error_class(error):
@@ -81,10 +84,23 @@ def backoff(config, failure_count):
     return ceiling / 2 + random.random() * ceiling / 2
 
 
-def retry_allowed(payload, failure_count, since_ms):
-    if payload.get("retry_within") is not None:
-        return time.time() - float(since_ms) / 1_000 < float(payload["retry_within"])
-    return failure_count <= int(payload.get("max_failures") or 0)
+def failures_before(payload):
+    """What another program has written, and that is no number, counts as zero."""
+    try:
+        return int(payload.get("failure_count") or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def retry_allowed(config, payload, failure_count, since_ms):
+    try:
+        if payload.get("retry_within") is not None:
+            return time.time() - float(since_ms) / 1_000 < float(payload["retry_within"])
+        return failure_count <= int(payload.get("max_failures") or 0)
+    except (TypeError, ValueError, OverflowError) as error:  # another program has written them
+        config.logger.warning("SolidJobs cannot read the retry options of job %s, it is not retried: %s",
+                              payload.get("id"), error)
+        return False
 
 
 class FailurePolicy:
@@ -113,7 +129,7 @@ class FailurePolicy:
         payload = dict(self.payload)
         now = time.time()
         now_ms = realtime_milliseconds()
-        failure_count = int(payload.get("failure_count") or 0) + 1
+        failure_count = failures_before(payload) + 1
         payload["exception_message"] = error_message(self.error)
         payload["exception_type"] = error_class(self.error)
         payload.setdefault("first_failed_ms", now_ms)
@@ -122,7 +138,7 @@ class FailurePolicy:
         if payload.get("retry_channel"):
             payload["channel"] = payload["retry_channel"]
 
-        if retry_allowed(payload, failure_count, payload["first_failed_ms"]):
+        if retry_allowed(self.config, payload, failure_count, payload["first_failed_ms"]):
             decision = retry_decision(self.config, payload, failure_count, self.error, self.application)
             if decision == "drop":
                 self._emit("dead", payload)
@@ -142,13 +158,15 @@ class FailurePolicy:
         return None
 
     def _member(self, payload):
+        """The code of the application can have put something into the job that JSON does not know, or that is nested too
+        deeply. The job is then stored as it was published."""
         try:
             return dump_json(payload)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             if self.stored is None:
                 raise
-            # The job has put something into its arguments that JSON does not know. They go back as they were published.
-            return dump_json({**payload, "arguments": json.loads(self.stored)["arguments"]})
+            published = publication_barrier.strip(json.loads(self.stored))
+            return dump_json({**published, **{key: payload[key] for key in OUTCOME if key in payload}})
 
     def _archive(self, payload, timestamp):
         member = self._member(payload)

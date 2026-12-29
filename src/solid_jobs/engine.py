@@ -27,6 +27,7 @@ class Engine:
         self.identity = identity
         self.processor_id = processor_id
         self.heartbeat = heartbeat
+        self.job = None  # the envelope of the job in progress, None between two jobs
         self._application = Interruptible()
         self._control = None
         self._quiet = False
@@ -53,7 +54,9 @@ class Engine:
                 if self._stopping or self._quiet:
                     self._requeue(claim)
                     continue
+                self.job = claim.envelope
                 succeeded, failures = self._process(claim)
+                self.job = None
                 processed += succeeded
                 failed += failures
         finally:

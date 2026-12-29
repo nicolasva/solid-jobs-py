@@ -181,7 +181,7 @@ class Publisher:
             return None, "unencodable"
         try:
             return self.promotion_envelope(original), None
-        except InvalidJobError:
+        except (InvalidJobError, RecursionError):  # nested almost as deeply as Redis can read: it would hold the others
             return None, "invalid_envelope"
 
     def promotion_envelope(self, envelope):

@@ -3,12 +3,15 @@ import queue
 import sys
 import threading
 import time
+import traceback
 from concurrent import interpreters
 
 from . import gateway, keyspace, recovery, settings, worker
 from .blueprint import Blueprint, redis_address
 from .errors import ConfigurationError, Error, RedisError
+from .failure_policy import error_class, error_message
 from .heartbeat import INTERVAL, Heartbeat
+from .instrumentation import emit, worker_attributes
 from .timer import Timer
 from .warm import WarmPool
 
@@ -20,14 +23,16 @@ SIDECAR_CHECK = 1.0
 class _Member:
     """A worker: its subinterpreter, the queue that commands it, and how it has ended."""
 
-    def __init__(self, name):
+    def __init__(self, name, processor_id):
         self.name = name
+        self.processor_id = processor_id
         self.interpreter = interpreters.create()
         self.control = interpreters.create_queue()
         self.thread = None
         self.ready = threading.Event()
         self.boot_error = None
         self.drained = threading.Event()  # nothing more to read from it
+        self.failure = None  # the arguments of Conductor._degrade
         self.status = None  # None while it runs
         self.counts = {}
 
@@ -53,12 +58,14 @@ class Conductor:
         self._reset()
 
     def _reset(self):
+        # The names of the parts that have ended by themselves since the start, see _keep.
+        self.degraded = []
         self._started = False
         self._members = []
         self._threads = {}
         self._messages = None
         self._requests = queue.SimpleQueue()
-        self._stop_scheduler = threading.Event()
+        self._stopping = threading.Event()
         self._stop_messages = threading.Event()
         self._stop_heartbeat = threading.Event()
         self._quiet = threading.Event()
@@ -68,7 +75,9 @@ class Conductor:
         self._processed = self._failed = 0
 
     def running(self):
-        return self._started
+        """False before the start and after the stop. Also as soon as a part has ended by itself: the others still work,
+        until somebody calls ``stop``."""
+        return self._started and not self.degraded
 
     def start(self):
         if self._started:
@@ -179,7 +188,7 @@ class Conductor:
                 self._start_worker(f"worker {name}:{processor_id}", processor_id, backend, snapshot, paths)
 
     def _start_worker(self, name, processor_id, backend, snapshot, paths):
-        member = _Member(name)
+        member = _Member(name, processor_id)
         member.interpreter.prepare_main(
             snapshot=snapshot, name=name, processor_id=processor_id, backend=backend, control=member.control,
             messages=self._messages, paths=json.dumps(paths))
@@ -188,15 +197,15 @@ class Conductor:
         member.thread.start()
 
     def _run_worker(self, member):
-        status = "stopped"
         try:
             member.interpreter.exec(worker.WORKER_CODE)
         except BaseException as error:  # ExecutionFailed carries the worker traceback
-            status = "crashed"
-            self.config.logger.error("SolidJobs %s crashed: %s", member.name, error)
-        member.status = status
+            member.failure = (error_class(error), error_message(error))
         self._messages.put(("drained", member.name))
         member.drained.wait(self.stop_grace)  # what an interpreter has sent vanishes with it
+        member.status = "crashed" if member.failure else "stopped"
+        if member.boot_error is None and (member.failure or not self._stopping.is_set()):
+            self._degrade(member.name, *member.failure or (), processor_id=member.processor_id)
         try:
             member.interpreter.close()  # here, because it waits for the threads that the jobs have left
         except Exception as error:
@@ -240,12 +249,32 @@ class Conductor:
 
     def _start_scheduler(self, snapshot):
         timer = Timer(Blueprint.from_snapshot(snapshot))
-        self._spawn("scheduler", timer.run, self._stop_scheduler.is_set)
+        self._spawn("scheduler", timer.run, self._stopping.is_set)
 
     def _spawn(self, name, target, *arguments):
-        thread = threading.Thread(target=target, args=arguments, name=f"solid-jobs-{name}", daemon=True)
+        thread = threading.Thread(target=self._keep, args=(name, target, *arguments), name=f"solid-jobs-{name}", daemon=True)
         self._threads[name] = thread
         thread.start()
+
+    def _keep(self, name, work, *arguments):
+        """Each part of the server works until the server tells it to stop. One that ends before, or with an error, has met
+        a defect. The others would go on as if nothing had happened."""
+        failure = ()
+        try:
+            work(*arguments)
+        except BaseException as error:
+            failure = (error_class(error), error_message(error), traceback.format_exc())
+        if failure or not self._stopping.is_set():
+            self._degrade(name, *failure)
+
+    def _degrade(self, name, kind=None, message=None, trace="", job=None, processor_id=None):
+        """The server cannot replace this part: ``running`` says so, and the command ends."""
+        self.degraded.append(name)
+        work = f" while it was handling job {job['id']} ({job['task']})" if job else ""
+        self.config.logger.error("SolidJobs %s has ended by itself%s: %s\n%s", name, work,
+                                 f"{kind}: {message}" if kind else "no error", trace)
+        emit(self.config, "degraded", job or {}, component=name, **worker_attributes(processor_id), error_class=kind,
+             error_message=message)
 
     def _read_messages(self):
         while True:
@@ -268,6 +297,9 @@ class Conductor:
             member = self._member(details[0])
             member.boot_error = details[1]
             member.ready.set()
+        elif event == "failed":
+            name, kind, message, trace, job = details
+            self._member(name).failure = (kind, message, trace, json.loads(job))
         elif event == "ended":
             name, processed, failed = details
             self._member(name).counts = {"processed": processed, "failed": failed}
@@ -326,7 +358,7 @@ class Conductor:
             member.control.put(command)
 
     def _shut_down(self, timeout):
-        self._stop_scheduler.set()
+        self._stopping.set()
         self._tell("stop")
         deadline = time.monotonic() + timeout
         for member in self._members:
@@ -342,6 +374,7 @@ class Conductor:
         self._end("heartbeat", max(deadline, time.monotonic() + self.stop_grace))
         self._stop_warm_pool()
         self._requests.put(None)
+        self._end("sidecars", max(deadline, time.monotonic() + self.stop_grace))
         self.config.close()
         self._started = False
         return [{"status": member.status, **member.counts} for member in self._members]
@@ -351,6 +384,8 @@ class Conductor:
             self._ended(name, self._threads[name], deadline)
 
     def _ended(self, name, thread, deadline):
+        if thread is threading.current_thread():  # its work is over: the application stops the server from its event, see _degrade
+            return True
         thread.join(max(deadline - time.monotonic(), 0.1))
         if not thread.is_alive():
             return True

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "solid-jobs-py"
-version = "0.3.2"
+version = "0.4.0"
 description = "SolidJobs for Python: task runner on PEP 734 subinterpreters. The jobs are stored in Redis, through the Ruby solid-redis gem, or in SolidEngine."
 readme = "README.md"
 license = "LGPL-3.0-or-later"

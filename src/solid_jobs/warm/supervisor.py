@@ -37,6 +37,7 @@ DEFAULTS = {
     "max_message_bytes": protocol.MAX_MESSAGE_BYTES,
     "allowed_modules": [],
 }
+ACCEPT_RETRY = 0.5
 _LOGGER = logging.getLogger("solid_jobs.warm")
 _PACKAGE_ROOT = str(Path(__file__).resolve().parents[2])
 
@@ -223,12 +224,22 @@ class WarmPool:
             raise WarmPoolError(f"warm worker {process.pid} failed to start: {message.get('error', 'unknown error')}")
 
     def _accept_loop(self):
+        """Only the stop ends it: the jobs would wait for an answer that never comes. A process can lack file descriptors or
+        threads for a moment."""
+        failing = False
         while not self._stopping.is_set():
+            connection = None
             try:
                 connection, _ = self._listener.accept()
-            except OSError:
-                return
-            self._thread(self._serve, "solid-jobs-warm-client", connection)
+                self._thread(self._serve, "solid-jobs-warm-client", connection)
+                failing = False
+            except (OSError, RuntimeError) as error:
+                if connection is not None:
+                    connection.close()
+                if not failing and not self._stopping.is_set():
+                    _LOGGER.error("warm pool cannot accept a connection, trying again: %s", error)
+                failing = True
+                self._stopping.wait(ACCEPT_RETRY)
 
     def _checkout(self, connection):
         while not self._stopping.is_set():
@@ -373,7 +384,7 @@ class WarmPool:
             try:
                 process = self._launch()
                 self._await_ready(process)
-            except WarmPoolError as error:
+            except (WarmPoolError, OSError) as error:
                 failures += 1
                 delay = min(0.1 * 2 ** failures, float(self.options["restart_backoff"]))
                 _LOGGER.warning("warm worker restart failed (%s); retrying in %.1fs", error, delay)

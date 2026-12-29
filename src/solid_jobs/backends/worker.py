@@ -30,6 +30,7 @@ class Worker:
         self.leases = LeaseKeeper(self.backend, config.logger)
         self.processed = 0
         self.failed = 0
+        self.job = None  # the envelope of the job in progress, None between two jobs
         self._application = Interruptible()
         self._cursor = 0
         self._claim_failures = 0
@@ -47,7 +48,9 @@ class Worker:
                     time.sleep(0.05 if self._quiet else IDLE)
                     continue
                 # Also during a stop: to give it back would cost the job one of its attempts.
+                self.job = claim.envelope
                 self._perform(claim)
+                self.job = None
         finally:
             self.leases.close()
             self.backend.close()
@@ -136,7 +139,7 @@ class Worker:
         """Mirrors FailurePolicy. The engine cannot store a changed job: its attempts count as the failures, and
         ``retry_within`` starts when the job is created."""
         envelope, attempt, application = claim.envelope, claim.attempt, self._application.run
-        if retry_allowed(envelope, attempt, envelope.get("created_ms") or realtime_milliseconds()):
+        if retry_allowed(self.config, envelope, attempt, envelope.get("created_ms") or realtime_milliseconds()):
             decision = retry_decision(self.config, envelope, attempt, error, application)
             if decision not in ("drop", "archive"):
                 delay = decision if decision is not None else backoff(self.config, attempt)

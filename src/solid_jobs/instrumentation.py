@@ -15,6 +15,7 @@ EVENTS = {
     "dead": "job.dead",
     "quarantined": "job.quarantined",
     "promotion_blocked": "job.promotion_blocked",
+    "degraded": "worker.degraded",
 }
 
 

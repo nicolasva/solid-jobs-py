@@ -67,6 +67,9 @@ Exécuter les workers :
 REDIS_URL=redis://127.0.0.1:6379/0 solid-jobs -r myapp.jobs -c 4 --channel critical,3 --channel default -t 25
 ```
 
+Lancez-la sous un superviseur qui la relance quand elle échoue, par exemple systemd avec `Restart=on-failure` et `RestartSec=5` : voir
+[Quand une partie du serveur s'arrête seule](#quand-une-partie-du-serveur-sarrête-seule).
+
 Options : `-r/--require`, `-C/--config` (TOML ou JSON), `-c/--concurrency`, `--channel nom[,poids]`,
 `-t/--timeout`, `--redis-url`, `--backend`, `--engine-url`, `--warm-*`. Signaux : `SIGTERM`/`SIGINT` arrêt gracieux (voir
 [Arrêt](#arrêt)), `SIGTSTP` quiet, `SIGTTIN` dump des threads.
@@ -210,7 +213,10 @@ Les intercepteurs de publication s'exécutent quand le job est publié, pas une 
 
 **Workers** : une erreur de Redis (`LOADING` après un redémarrage, `READONLY`, `OOM`, droit ACL manquant), un `sys.exit()` dans un job ou
 des arguments modifiés par le job n'arrêtent plus un worker. Un sidecar mort est relancé sur la même socket en une seconde.
-Un worker dont le code plante malgré tout n'est pas relancé : le serveur le signale, et `stop()` le rapporte (`crashed`).
+Un worker qui s'arrête malgré tout n'est pas relancé : [le serveur le signale et s'arrête](#quand-une-partie-du-serveur-sarrête-seule).
+
+**Options illisibles** : un job dont un autre programme a mal écrit `max_failures` ou `retry_within` n'est pas repris quand il échoue. Il part
+dans les échecs, avec un avertissement.
 
 **fork** (gunicorn avec `--preload`, `multiprocessing` en mode `fork`) : un processus enfant ouvre ses propres connexions.
 
@@ -259,6 +265,27 @@ réduisez `--timeout`.
 
 Le sidecar et les processus chauds ignorent les signaux d'arrêt et se terminent avec le serveur : systemd, Heroku et Ctrl-C envoient le
 signal à tous les processus à la fois, et les derniers jobs n'auraient plus pu être confirmés.
+
+## Quand une partie du serveur s'arrête seule
+
+Un serveur a des workers, un scheduler, un heartbeat, un thread qui lit les messages des workers et un autre qui surveille les sidecars.
+Chacun travaille jusqu'à l'arrêt du serveur. S'il s'arrête avant, il a rencontré un défaut, et le serveur ne sait pas le remplacer. Depuis
+la 0.4.0, le serveur ne continue plus sans lui :
+
+- Une erreur `has ended by itself` donne dans les logs le nom de cette partie, la raison et le job en cours. L'événement `worker.degraded`
+  part aussi (`component`, `error_class`, `error_message` et les identifiants du job).
+- La commande `solid-jobs` s'arrête alors comme après `SIGTERM` : les autres jobs en cours ont leur délai. Elle se termine avec le statut 1.
+- Le job de la partie arrêtée retourne dans sa file. Avec SolidEngine, il revient à la fin de son bail.
+
+**Lancez la commande sous un superviseur qui la relance.** Avec systemd, `Restart=on-failure` et `RestartSec=5` : sans cette pause, systemd
+abandonne après cinq démarrages en dix secondes. Avec Docker, une règle comme `on-failure`. Kubernetes le fait par défaut.
+
+**Un programme qui lance lui-même un `Conductor`** doit regarder `server.running()` de temps en temps. Il devient faux dès qu'une partie s'est
+arrêtée, et `server.degraded` donne son nom. Mais les autres travaillent jusqu'à l'appel de `stop()` : n'écrivez donc pas
+`if server.running(): server.stop()`. L'instrumenteur peut aussi appeler `stop()` quand il reçoit `worker.degraded`. Après `stop()`, le même
+`Conductor` peut démarrer à nouveau.
+
+Un job qui arrête son serveur à chaque fois, par exemple avec `os._exit()` ou en prenant toute la mémoire, revient à chaque démarrage.
 
 ## Protocole du sidecar
 

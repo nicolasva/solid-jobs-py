@@ -88,6 +88,47 @@ class WarmMarked(MarkedTask, channel="default", max_failures=0, execution_mode="
     pass
 
 
+class EndOfWorker(BaseException):
+    def __str__(self):
+        raise RuntimeError("no message")
+
+
+class EndsItsWorker(Task, channel="default", max_failures=0):
+    """The failure of this job goes through an instrumenter that ends the worker, which no error of a job does."""
+
+    def execute_task(self, unreadable=False):
+        class Ends:
+            def instrument(self, name, payload=None):
+                if name == "job.failed":
+                    raise EndOfWorker if unreadable else SystemExit("a defect")
+
+        settings.config().instrumenter = Ends()
+        raise RuntimeError("boom")
+
+
+class PutsAnObjectIntoItsEnvelope(Task, channel="default", max_failures=3):
+    @classmethod
+    def retry_delay(cls, failure_count, error, envelope):
+        envelope["context"] = object()
+        return 0
+
+    def execute_task(self, value):
+        raise RuntimeError("boom")
+
+
+class NestsItsArguments(Task, channel="default", max_failures=3):
+    """Deeper than JSON can write."""
+
+    @classmethod
+    def retry_delay(cls, failure_count, error, envelope):
+        return 0
+
+    def execute_task(self, box):
+        for _ in range(100_000):
+            box["value"] = {"value": box["value"]}
+        raise RuntimeError("boom")
+
+
 class BusyTask(Task, channel="default", max_failures=3):
     """Counts itself at its end, over the connection of the worker."""
 

@@ -116,6 +116,9 @@ def main(argv=None):
         # Not earlier: a second signal would end the process at once and cut the jobs.
         for name, old in previous.items():
             signal.signal(getattr(signal, name), old)
+    if server.degraded:
+        config.logger.error("solid-jobs ends with status 1 because of %s", ", ".join(server.degraded))
+        return 1
     return 0
 
 
@@ -142,7 +145,9 @@ def _end_now(server):
 
 
 def _wait_for_shutdown(server, wake, state):
-    while True:
+    """Until a signal, or until the server no longer runs: the application has stopped it, or a part of it has ended by
+    itself. The server cannot replace this part, so the process ends, and its supervisor starts another one."""
+    while server.running():
         wake.wait(0.5)
         wake.clear()
         while state["signals"]:

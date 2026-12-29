@@ -51,4 +51,8 @@ class LeaseKeeper:
                 self._lease = None
                 self.logger.warning("SolidJobs lost the lease of job %s, another worker may run it too: %s",
                                     lease.id, error)
+        except Exception as error:  # this thread goes on: without it, each later job of this worker would lose its lease
+            self.logger.warning("SolidJobs could not extend the lease of job %s, trying again: %s: %s",
+                                lease.id, type(error).__name__, error)
+            return False
         return True

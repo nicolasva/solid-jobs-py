@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.4.0
+
+Avant la mise à jour, vérifiez que la commande `solid-jobs` est relancée quand elle se termine avec le statut 1, par exemple par systemd avec
+`Restart=on-failure` et `RestartSec=5`.
+
+### Changé
+
+- **Un serveur ne continue plus sans une partie qui s'est arrêtée seule.** Quand un worker, le scheduler, le heartbeat ou un autre de ses
+  threads s'arrêtait à cause d'un défaut, le serveur continuait et se disait toujours en marche. Sans worker, il n'exécutait plus rien.
+  Maintenant, les logs donnent le nom de cette partie, la raison et le job en cours. La commande laisse finir les autres jobs, puis se termine
+  avec le statut 1. Voir « Quand une partie du serveur s'arrête seule » dans le README.
+- **Pour un programme qui lance lui-même un `Conductor`**, `running()` devient faux dès qu'une partie s'est arrêtée seule. Les autres
+  travaillent encore jusqu'à l'appel de `stop()` : `if server.running(): server.stop()` n'arrête donc rien dans ce cas, appelez `stop()` sans
+  condition.
+
+### Ajouté
+
+- `server.degraded` : les noms des parties qui se sont arrêtées seules. L'événement `worker.degraded`, émis à ce moment.
+
+### Corrigé
+
+Un worker s'arrêtait pour de bon dans ces cas, et continue maintenant :
+
+- **Un job dont les options de reprise sont illisibles**, parce qu'un autre programme les a écrites. Quand il échoue, il part dans les échecs,
+  avec un avertissement. Un `failure_count` illisible compte pour zéro.
+- Un job qui échoue après avoir imbriqué ses arguments trop profondément pour JSON, ou dont `retry_delay` ajoute au job ce que JSON refuse.
+  Il est rangé tel qu'il a été publié.
+
+Et aussi :
+
+- **Le pool de processus chauds survit à un manque passager de fichiers ouverts.** Il n'écoutait plus, et chaque job chaud attendait jusqu'à
+  `job_timeout` avant d'échouer ; ou il perdait un processus pour de bon.
+- **Un job planifié imbriqué sur presque 1 000 niveaux ne bloque plus les suivants.** Le scheduler échouait sur lui à chaque passage, et plus
+  aucun job planifié ni aucune reprise ne partait. Ce job va maintenant en quarantaine.
+- Le bail d'un job SolidEngine est encore prolongé après une réponse incompréhensible du serveur SolidEngine.
+- Quand l'application arrête elle-même le serveur que reçoit son hook `startup`, la commande se termine. Elle restait, sans serveur.
+
+### Limite connue
+
+- Un job qui arrête son serveur à chaque fois, par exemple avec `os._exit()` ou en prenant toute la mémoire, revient à chaque démarrage.
+
 ## 0.3.2
 
 Le code est celui de la 0.3.1. Vérifiée avec Python 3.14 et 3.15, Ruby 3.2 à 4.0, et SolidEngine 1.2.1 et 1.3.0.

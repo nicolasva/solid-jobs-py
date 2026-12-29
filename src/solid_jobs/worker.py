@@ -8,6 +8,7 @@ import queue
 import sys
 import threading
 import time
+import traceback
 
 from .errors import GatewayError
 
@@ -68,6 +69,7 @@ def main(snapshot, name, processor_id, backend, control, messages, paths):
     from .backends import Worker
     from .blueprint import Blueprint
     from .engine import Engine
+    from .failure_policy import error_class, error_message
 
     config = None
     gateways = _Gateways(name, messages)
@@ -113,7 +115,13 @@ def main(snapshot, name, processor_id, backend, control, messages, paths):
     try:
         begun.wait()  # no worker takes a job before all are ready: a start that fails has not run any
         result = runner.run(commands)
+    except BaseException as error:
+        # Not raised again: Python 3.14 never leaves an interpreter whose last error has no readable message.
+        job = runner.job and {key: runner.job.get(key) for key in ("id", "channel", "task")}
+        messages.put(("failed", name, error_class(error), error_message(error), "".join(traceback.format_exception(error)),
+                      json.dumps(job)))
+    else:
+        messages.put(("ended", name, result["processed"], result["failed"]))
     finally:
         finished.set()
         listener.join()
-    messages.put(("ended", name, result["processed"], result["failed"]))
