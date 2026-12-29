@@ -6,7 +6,7 @@ import time
 import traceback
 from concurrent import interpreters
 
-from . import gateway, keyspace, recovery, settings, worker
+from . import claim, gateway, keyspace, recovery, settings, worker
 from .blueprint import Blueprint, redis_address
 from .errors import ConfigurationError, Error, RedisError
 from .failure_policy import error_class, error_message
@@ -23,9 +23,10 @@ SIDECAR_CHECK = 1.0
 class _Member:
     """A worker: its subinterpreter, the queue that commands it, and how it has ended."""
 
-    def __init__(self, name, processor_id):
+    def __init__(self, name, processor_id, redis):
         self.name = name
         self.processor_id = processor_id
+        self.redis = redis  # not a worker of another backend
         self.interpreter = interpreters.create()
         self.control = interpreters.create_queue()
         self.thread = None
@@ -188,7 +189,7 @@ class Conductor:
                 self._start_worker(f"worker {name}:{processor_id}", processor_id, backend, snapshot, paths)
 
     def _start_worker(self, name, processor_id, backend, snapshot, paths):
-        member = _Member(name, processor_id)
+        member = _Member(name, processor_id, redis=backend is None)
         member.interpreter.prepare_main(
             snapshot=snapshot, name=name, processor_id=processor_id, backend=backend, control=member.control,
             messages=self._messages, paths=json.dumps(paths))
@@ -361,6 +362,7 @@ class Conductor:
         self._stopping.set()
         self._tell("stop")
         deadline = time.monotonic() + timeout
+        self._announce_stop()
         for member in self._members:
             if not self._ended(member.name, member.thread, deadline):
                 member.status = "abandoned"
@@ -378,6 +380,17 @@ class Conductor:
         self.config.close()
         self._started = False
         return [{"status": member.status, **member.counts} for member in self._members]
+
+    def _announce_stop(self):
+        """If this process is killed before its jobs have ended, they are not the cause. The job of a worker that has already
+        ended by itself is."""
+        if "heartbeat" not in self._threads:  # no worker either
+            return
+        ended = [member.processor_id for member in self._members if member.name in self.degraded and member.redis]
+        try:
+            claim.stopping(self.config, self.identity, ended)
+        except RedisError as error:
+            self.config.logger.warning("SolidJobs could not tell Redis that this server stops: %s: %s", type(error).__name__, error)
 
     def _end(self, name, deadline):
         if name in self._threads:

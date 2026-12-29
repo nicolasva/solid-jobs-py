@@ -70,6 +70,8 @@ class Blueprint:
         self.reliable_fetch = True
         self.retry_base_delay = 15.0
         self.retry_max_delay = 3_600.0
+        self._max_crashes = 3
+        self.mixed = False  # set in the workers of a server that also has channels of another backend than Redis
         self.discarded_limit = 10_000
         self.discarded_retention = 180 * 24 * 60 * 60
         self.logger = logging.getLogger("solid_jobs")
@@ -177,6 +179,7 @@ class Blueprint:
     def scoped_to(self, channel):
         """A configuration that only reads this channel, over the connection of this one."""
         scoped = Blueprint(redis_url=self.redis_url, concurrency=1, channels=[(channel, 1)])
+        scoped.max_crashes = None  # a program that takes jobs itself has no beat: it looks dead while it works
         scoped._redis_pool = self.redis_pool
         scoped.logger, scoped.instrumenter, scoped.identity = self.logger, self.instrumenter, self.identity
         return scoped
@@ -332,6 +335,18 @@ class Blueprint:
         self._channel_order = mode
 
     @property
+    def max_crashes(self):
+        """How many times a job comes back after its server has ended while it was running. After one more, it goes to the
+        discarded tasks. None: each time."""
+        return self._max_crashes
+
+    @max_crashes.setter
+    def max_crashes(self, number):
+        if number is not None and (type(number) is not int or number < 0):
+            raise ValueError("max_crashes must be None or an integer that is not negative")
+        self._max_crashes = number
+
+    @property
     def default_task_options(self):
         return dict(self._default_task_options)
 
@@ -376,6 +391,8 @@ class Blueprint:
             "discarded_retention": self.discarded_retention,
             "retry_base_delay": self.retry_base_delay,
             "retry_max_delay": self.retry_max_delay,
+            "max_crashes": self.max_crashes,
+            "mixed": bool(self.engine_channel_entries),
             "publish_interceptors": self.publish_interceptors.export(),
             "execute_interceptors": self.execute_interceptors.export(),
             "identity": self.identity,
@@ -399,7 +416,7 @@ class Blueprint:
         config.ruby_command = tuple(data["ruby_command"])
         for name in ("backend", "url", "backends", "channel_backends", "reliable_fetch", "on_complex_arguments",
                      "poll_interval_average", "shutdown_timeout", "discarded_limit", "discarded_retention",
-                     "retry_base_delay", "retry_max_delay"):
+                     "retry_base_delay", "retry_max_delay", "max_crashes", "mixed"):
             setattr(config, name, data[name])
         config.default_task_options = data["default_task_options"]
         config.identity = data["identity"]

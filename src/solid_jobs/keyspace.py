@@ -7,6 +7,7 @@ DISCARDED = f"{PREFIX}:discarded"
 NODES = f"{PREFIX}:nodes"
 ATTEMPTS = f"{PREFIX}:attempts"
 PUBLICATION_PREFIX = f"{PREFIX}:publication:"
+CRASHES_PREFIX = f"{PREFIX}:crashes:"
 PROCESSED = f"{PREFIX}:metrics:processed"
 FAILED = f"{PREFIX}:metrics:failed"
 CHANNEL_PREFIX = f"{PREFIX}:channel:"
@@ -33,6 +34,11 @@ def node_work(identity):
 
 def node_signals(identity):
     return f"{node(identity)}:signals"
+
+
+def crashes(job_id):
+    """The servers that have ended while this job was running, see recovery.py."""
+    return f"{CRASHES_PREFIX}{job_id}"
 
 
 def claims(identity):

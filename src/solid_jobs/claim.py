@@ -20,6 +20,10 @@ ABANDONED_AFTER_MS = 5_000
 # How often a claim logs that it has met something else than a job, or that Redis refuses the quarantine.
 NOTICE_INTERVAL = 60.0
 
+# On a server that also works for SolidEngine, a job that is alone in Redis is not alone in the process. It takes so many
+# crashes more to abandon it.
+DOUBT = 7
+
 
 def _script(text):
     return (text.replace("__FIELD__", publication_barrier.FIELD).replace("__LOOK_AHEAD__", str(LOOK_AHEAD))
@@ -93,9 +97,34 @@ end
 # Replies nil without a job, {payload} for an entry that is not a job, and 0 if this worker already has a claim. It only
 # asks for a job when it has none, so Redis has run an earlier call too late, after the worker had given up waiting for its
 # reply. A second claim would hide the first one.
+#
+# A server that ends takes all its jobs with it, and one of them can be the cause (see RESTORE_ONE in recovery.py). A job that
+# was there ``max_crashes`` times, and never alone, therefore runs alone the next time: either it ends well, or nothing else has
+# ended the server. Two such jobs never run together on a server, the second one goes behind the others of its channel. The gate
+# keeps the other workers of the server from taking a job. It holds
+# - the channel of this job while the jobs that already run have time to end. Then it runs, with those that still do;
+# - its claim token while it runs alone.
+# It runs alone for 60 seconds the first time, then for twice as long after each crash, up to 68 hours. The jobs that already run
+# have 60 seconds as well. The reply is {payload, 0, crashes} when it has to wait, and has the number of its crashes in third
+# place when it starts alone at once.
+#
+# KEYS: channel, claimed list, claims of the node, attempts.
+# ARGV: claim token, node, worker, time, prefix of the barriers, limit of the crashes (or empty). Then, only where they are
+# needed, because each argument costs time: the job that ACK_AND_RESERVE ends (three places), DOUBT, the claim that the job waits
+# for (Node.js), and another time alone (for the tests of the Ruby version).
 RESERVE = FIND + """\
-if redis.call("exists", KEYS[2]) == 1 then
-  return 0
+local gate = KEYS[3] .. ":gate"
+local waited
+if redis.call("exists", KEYS[2], gate) > 0 then
+  if redis.call("exists", KEYS[2]) == 1 then
+    return 0
+  end
+  if redis.call("get", gate) ~= KEYS[1]
+    or (redis.call("hlen", KEYS[3]) > 0 and redis.call("pttl", gate) > 5000) then
+    return nil
+  end
+  redis.call("del", gate)
+  waited = true
 end
 local payload, job = find(ARGV[5])
 if not job then
@@ -103,6 +132,41 @@ if not job then
 end
 
 local attempt = redis.call("hincrby", KEYS[4], job["id"], 1)
+local limit = tonumber(ARGV[6])
+local crashes, suspect
+if limit and attempt > 1 then
+  local id, doubt = job["id"]
+  if type(id) == "number" then
+    id = string.format("%.17g", id)
+  end
+  local counted = redis.pcall("hvals", "solid_jobs:crashes:" .. id)
+  for _, running in ipairs(counted) do
+    doubt = doubt or running ~= "1"
+  end
+  if doubt and #counted >= limit then
+    local alone = tonumber(ARGV[12]) or 60000
+    crashes = #counted
+    local running = redis.call("hvals", KEYS[3])
+    for _, metadata in ipairs(running) do
+      local readable, claim = pcall(cjson.decode, metadata)
+      if readable and claim["suspect"] then
+        redis.call("hincrby", KEYS[4], job["id"], -1)
+        redis.call("lpush", KEYS[1], payload)
+        redis.call("lrem", KEYS[1], -1, payload)
+        return nil
+      end
+    end
+    if #running > 0 and not waited then
+      redis.call("hincrby", KEYS[4], job["id"], -1)
+      redis.call("set", gate, KEYS[1], "PX", alone + 5000)
+      return {payload, 0, crashes}
+    end
+    suspect = true
+    if #running == 0 then
+      redis.call("set", gate, ARGV[1], "PX", alone * 2 ^ math.min(crashes - limit, 12))
+    end
+  end
+end
 local metadata = {
   task_id = job["id"],
   claim_token = ARGV[1],
@@ -110,12 +174,16 @@ local metadata = {
   executor_id = ARGV[3],
   channel = job["channel"],
   claimed_at = tonumber(ARGV[4]),
-  attempt = attempt
+  attempt = attempt,
+  max_crashes = limit,
+  doubt = tonumber(ARGV[10]),
+  behind = ARGV[11] ~= "" and ARGV[11] or nil,
+  suspect = suspect
 }
 redis.call("hset", KEYS[3], ARGV[3], cjson.encode(metadata))
 redis.call("lpush", KEYS[2], payload)
 redis.call("lrem", KEYS[1], -1, payload)
-return {payload, attempt}
+return {payload, attempt, not waited and crashes or nil}
 """
 
 POP_READY = FIND + """\
@@ -135,28 +203,33 @@ redis.call("hset", KEYS[1], ARGV[2], cjson.encode(metadata))
 return attempt
 """
 
-ACK = """\
-local metadata = redis.call("hget", KEYS[2], ARGV[2])
-if not metadata then
-  return 0
+# Whether this is the claim with this token. It looks at the text first, because decoding each claim costs time.
+OWNS = """\
+local function owns(metadata, token)
+  return string.find(metadata, '"claim_token":"' .. token .. '"', 1, true)
+    or cjson.decode(metadata)["claim_token"] == token
 end
-if cjson.decode(metadata)["claim_token"] ~= ARGV[3] then
+"""
+
+ACK = OWNS + """\
+local metadata = redis.call("hget", KEYS[2], ARGV[2])
+if not metadata or not owns(metadata, ARGV[3]) then
   return 0
 end
 local removed = redis.call("lrem", KEYS[1], 1, ARGV[1])
 redis.call("hdel", KEYS[2], ARGV[2])
+if string.find(metadata, '"suspect":true', 1, true) then
+  redis.call("del", KEYS[2] .. ":gate")
+end
 if removed > 0 then
   redis.call("hdel", KEYS[3], ARGV[4])
 end
 return removed
 """
 
-REQUEUE = """\
+REQUEUE = OWNS + """\
 local metadata = redis.call("hget", KEYS[2], ARGV[2])
-if not metadata then
-  return 0
-end
-if cjson.decode(metadata)["claim_token"] ~= ARGV[3] then
+if not metadata or not owns(metadata, ARGV[3]) then
   return 0
 end
 local removed = redis.call("lrem", KEYS[1], 1, ARGV[1])
@@ -164,19 +237,43 @@ if removed > 0 then
   redis.call("rpush", KEYS[3], ARGV[1])
 end
 redis.call("hdel", KEYS[2], ARGV[2])
+if string.find(metadata, '"suspect":true', 1, true) then
+  redis.call("del", KEYS[2] .. ":gate")
+end
 return removed
+"""
+
+# Marks the jobs that a server still runs when it is told to stop: if its process is killed before they end, they are not the
+# cause. But the job of a worker that has ended by itself is.
+# KEYS: claims of the node. ARGV: the workers that have ended by themselves.
+STOPPING = """\
+local ended = {}
+for _, executor in ipairs(ARGV) do
+  ended[executor] = true
+end
+local claims = redis.call("hgetall", KEYS[1])
+for index = 1, #claims, 2 do
+  local readable, claim = pcall(cjson.decode, claims[index + 1])
+  if readable and type(claim) == "table" and not ended[claims[index]] then
+    claim["stopping"] = true
+    redis.call("hset", KEYS[1], claims[index], cjson.encode(claim))
+  end
+end
 """
 
 # ACK, then RESERVE with its own keys and arguments. In one script, both run or none does: as two commands, a Redis that
 # has restarted could know only the second script, and the finished job would run again.
-ACK_AND_RESERVE = """\
+ACK_AND_RESERVE = OWNS + """\
 local acknowledged = 0
 local held = redis.call("hget", KEYS[3], ARGV[3])
-if held and cjson.decode(held)["claim_token"] == ARGV[7] then
-  acknowledged = redis.call("lrem", KEYS[2], 1, ARGV[6])
+if held and owns(held, ARGV[8]) then
+  acknowledged = redis.call("lrem", KEYS[2], 1, ARGV[7])
   redis.call("hdel", KEYS[3], ARGV[3])
+  if string.find(held, '"suspect":true', 1, true) then
+    redis.call("del", KEYS[3] .. ":gate")
+  end
   if acknowledged > 0 then
-    redis.call("hdel", KEYS[4], ARGV[8])
+    redis.call("hdel", KEYS[4], ARGV[9])
   end
 end
 local function reserve()
@@ -223,6 +320,16 @@ class ClaimRecord:
             return int(removed) == 1
         self.redis_pool.call("RPUSH", destination, self.payload)
         return True
+
+    def withdraw_crash(self):
+        """Another server has taken this job back while this one was cut off from Redis. It has counted a crash that did not
+        happen."""
+        self.redis_pool.idempotent_call("HDEL", keyspace.crashes(self.id), self.claim_token)
+
+
+def stopping(config, identity, ended):
+    """A server is told to stop, see STOPPING."""
+    config.redis_pool.idempotent_call("EVAL", STOPPING, 1, keyspace.claims(identity), *ended)
 
 
 class Claim:
@@ -416,26 +523,40 @@ class Claim:
     def _claim_now(self, source):
         claim_token = secrets.token_hex(16)
         keys = [source, self.claimed_key, self.claims_key, keyspace.ATTEMPTS]
-        arguments = (claim_token, self.identity, self.processor_id, time.time(), keyspace.PUBLICATION_PREFIX)
+        limit = self.config.max_crashes
+        arguments = (claim_token, self.identity, self.processor_id, time.time(), keyspace.PUBLICATION_PREFIX,
+                     "" if limit is None else limit)
         if self.pending is not None:
             result = self._ack_and_reserve(keys, arguments)
         else:
+            if self.config.mixed:
+                arguments += ("", "", "", DOUBT)
             result = run_script(self.redis_pool, RESERVE, RESERVE_SHA, keys, *arguments, exact=True)
         if result == 0:
             return self._existing_claim()
         if result is None:
             return None
-        payload, *attempt = result
-        if not attempt:
+        payload, attempt, crashes = (*result, None, None)[:3]
+        if attempt is None:
             return self._set_aside(payload, quarantine.refusal_of(payload), claimed=False, source=source)
-        return self._record(payload, self.channel_names[source], claim_token=claim_token,
-                            attempt=int(attempt[0]))
+        if crashes is not None:
+            self._report_suspect(payload, crashes)
+        if int(attempt) == 0:
+            return None
+        return self._record(payload, self.channel_names[source], claim_token=claim_token, attempt=int(attempt))
+
+    def _report_suspect(self, payload, crashes):
+        job = load_object(payload)
+        self.config.logger.warning("SolidJobs lets job %s (%s) run alone, this server takes no other one for a while: it was running "
+                                   "each of the %s times that its server has ended", job.get("id"), job.get("task"), crashes)
 
     def _ack_and_reserve(self, keys, arguments):
         record, on_result = self.pending
+        arguments += (record.payload, record.claim_token, record.id)
+        if self.config.mixed:
+            arguments += (DOUBT,)
         acknowledged, *reservation = run_script(  # without a job for it, Redis leaves the reservation out
-            self.redis_pool, ACK_AND_RESERVE, ACK_AND_RESERVE_SHA, keys,
-            *arguments, record.payload, record.claim_token, record.id, exact=True)
+            self.redis_pool, ACK_AND_RESERVE, ACK_AND_RESERVE_SHA, keys, *arguments, exact=True)
         self.pending = None
         on_result(int(acknowledged) == 1)
         return reservation[0] if reservation else None

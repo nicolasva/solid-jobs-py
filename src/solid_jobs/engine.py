@@ -190,6 +190,7 @@ class Engine:
     def _acknowledged(self, claim, acknowledged):
         if not acknowledged:
             self.config.logger.warning("Claim fencing rejected stale completion: %s", claim.claim_token)
+            self._withdraw_crash(claim)
             return
         self._announce("acknowledged", claim.envelope, **self._telemetry_attributes(claim))
 
@@ -199,12 +200,20 @@ class Engine:
             requeued = self._settle(claim, claim.requeue) if claim.claimed_key else claim.requeue()
             if not requeued:
                 self.config.logger.warning("Claim fencing rejected stale requeue: %s", claim.claim_token)
+                self._withdraw_crash(claim)
         except _Unsettled:
             pass
         except RedisError as error:
             self.config.logger.error(
                 "SolidJobs could not give job %s back to channel %s: %s: %s; it may be lost (reliable_fetch is false)",
                 claim.id, claim.channel, type(error).__name__, error)
+
+    @staticmethod
+    def _withdraw_crash(claim):
+        try:
+            claim.withdraw_crash()
+        except RedisError:
+            pass  # it counts then, for some days: see recovery.py
 
     def _retrieve(self):
         try:

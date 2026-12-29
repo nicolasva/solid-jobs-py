@@ -180,7 +180,7 @@ class ClaimTest(IsolatedTestCase):
     def late_reservation(self):
         """The call of a worker that Redis has received long after it was sent."""
         return self.redis.call("EVAL", RESERVE, 4, CHANNEL, CLAIMED, CLAIMS, keyspace.ATTEMPTS,
-                               "late-token", "host:1:x", 0, time.time(), keyspace.PUBLICATION_PREFIX)
+                               "late-token", "host:1:x", 0, time.time(), keyspace.PUBLICATION_PREFIX, 3)
 
     def test_a_late_reservation_takes_nothing_while_the_worker_has_a_job(self):
         self.push(job("first"), job("second"))

@@ -11,6 +11,7 @@ EVENTS = {
     "failed": "job.failed",
     "retry_scheduled": "job.retry_scheduled",
     "acknowledged": "job.acknowledged",
+    "crashed": "job.crashed",
     "recovered": "job.recovered",
     "dead": "job.dead",
     "quarantined": "job.quarantined",
